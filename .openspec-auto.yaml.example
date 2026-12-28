@@ -1,0 +1,27 @@
+# Example local model routing for /openspec-auto subagents
+# Copy this file to .openspec-auto.yaml (which is gitignored) to customize locally:
+#   cp .openspec-auto.yaml.example .openspec-auto.yaml
+#
+# Priority order per role:
+#   models.<role> -> models.default -> inherit (uses the primary agent's current/default model)
+#
+# Set any role to "inherit" or to a model identifier / tier alias supported by your
+# agent runtime (e.g., Antigravity, Claude Code, Cursor, Codex, Gemini CLI).
+
+models:
+  default: inherit
+
+  # 1. Read-only codebase reconnaissance before planning or debugging (optional)
+  explorer: inherit
+
+  # 2. Proposal, delta specs, architecture design, and task breakdown (openspec-propose)
+  planner: inherit
+
+  # 3. Feature coding and task execution (openspec-apply-change)
+  implementer: inherit
+
+  # 4. Independent test execution, build checks, and spec scenario verification (Gate 2)
+  verifier: inherit
+
+  # 5. Delta-to-main spec merging, validation, and archiving (openspec-archive-change)
+  archiver: inherit
