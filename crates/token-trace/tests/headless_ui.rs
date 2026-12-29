@@ -1328,9 +1328,10 @@ fn topbar_renders_brand_logo_image_and_fits_minimum_window_width() {
             logo_rect.w,
             logo_rect.h
         );
+        let expected_version_badge = concat!("v", env!("CARGO_PKG_VERSION"));
         assert!(
-            h.find(Role::Label, "v0.1.0").is_some(),
-            "topbar version badge must display v0.1.0"
+            h.find(Role::Label, expected_version_badge).is_some(),
+            "topbar version badge must display {expected_version_badge}"
         );
 
         let theme_btn = h

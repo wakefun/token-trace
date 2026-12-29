@@ -63,16 +63,16 @@
 
 前往项目的 **GitHub Releases** 页面下载对应系统与 CPU 架构的归档包以及校验清单 `SHA256SUMS.txt`：
 
-| 平台 | CPU 架构 | 发布归档文件名 | 解压后的可执行文件 |
+| 平台 | CPU 架构 | 发布文件名 | 安装内容 / 可执行文件 |
 | :--- | :--- | :--- | :--- |
 | Windows | `x86_64` | `token-trace-windows-x86_64.zip` | `token-trace.exe` |
 | Windows | `aarch64` | `token-trace-windows-aarch64.zip` | `token-trace.exe` |
-| macOS | `x86_64` (Intel) | `token-trace-macos-x86_64.tar.gz` | `token-trace` |
-| macOS | `aarch64` (Apple Silicon) | `token-trace-macos-aarch64.tar.gz` | `token-trace` |
+| macOS | `x86_64` (Intel) | `token-trace-macos-x86_64.dmg` | `Token Trace.app` |
+| macOS | `aarch64` (Apple Silicon) | `token-trace-macos-aarch64.dmg` | `Token Trace.app` |
 | Linux | `x86_64` | `token-trace-linux-x86_64.tar.gz` | `token-trace` |
 | Linux | `aarch64` | `token-trace-linux-aarch64.tar.gz` | `token-trace` |
 
-#### 校验 `SHA256SUMS.txt` 并解压
+#### 校验 `SHA256SUMS.txt` 并安装 / 解压
 
 - **Linux**:
   ```bash
@@ -82,7 +82,11 @@
 - **macOS**:
   ```bash
   shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-  tar -xzf token-trace-macos-aarch64.tar.gz
+  # 双击 token-trace-macos-aarch64.dmg（Intel 机型为 token-trace-macos-x86_64.dmg），
+  # 在挂载的磁盘映像中将 Token Trace.app 拖拽至 Applications 即可完成安装。
+
+  # 安装后也可通过命令行直接调用应用包内嵌 CLI 执行只读自检：
+  "/Applications/Token Trace.app/Contents/MacOS/token-trace" --verify-local --json
   ```
 - **Windows (PowerShell)**:
   ```powershell
@@ -91,8 +95,8 @@
   Expand-Archive token-trace-windows-x86_64.zip -DestinationPath .
   ```
 
-> **未签名二进制说明**：当前发布产物通过无外部密钥的 GitHub Actions 自动构建，暂未进行 Apple Developer ID 公证或 Windows Authenticode 签名。校验 `SHA256SUMS.txt` 通过后：
-> - **macOS**：若通过浏览器下载被 Gatekeeper 拦截，可执行 `xattr -d com.apple.quarantine ./token-trace` 移除隔离属性后再运行。
+> **未公证 / 未签名说明**：当前发布产物通过无外部密钥的 GitHub Actions 自动构建（macOS `.app` 应用包使用本地临时签名 ad-hoc signing，暂未进行 Apple Developer ID 公证或 Windows Authenticode 签名）。校验 `SHA256SUMS.txt` 通过后：
+> - **macOS**：若通过浏览器下载并安装到 `/Applications` 后被 Gatekeeper 拦截，可执行 `xattr -cr "/Applications/Token Trace.app"` 移除隔离属性后再打开。
 > - **Windows**：若触发 SmartScreen 提示，可点击 **更多信息** → **仍要运行**。
 
 ### 从源码构建
@@ -114,7 +118,7 @@ cargo build --release --locked --bin token-trace
 所有多平台构建与发布逻辑集中在单一工作流 [.github/workflows/release.yml](.github/workflows/release.yml) 中，仅依赖 GitHub 内置令牌（零外部 Secrets）：
 
 - **手动演练（`workflow_dispatch`）**：在任意非 `v*` 分支手动触发 `Release` 工作流，将编译并校验全部 6 个目标平台，生成 6 个归档包和 `SHA256SUMS.txt`，打包为可下载的 `token-trace-release-assets` 工作流产物，**不会**创建或修改任何 GitHub Release。
-- **正式发布（推送 `v*` 标签）**：推送匹配 `v*` 的标签（例如 `git tag v0.1.0 && git push origin v0.1.0`；包含 `-` 的预发布标签如 `v0.1.0-rc.1` 会自动标记为 Pre-release），工作流在全部 6 个平台编译与校验通过后自动创建或幂等更新对应 GitHub Release，附带自动生成的 Release Notes 与全部 7 个发布文件。
+- **正式发布（推送 `v*` 标签）**：推送匹配 `v*` 的标签（例如 `git tag v0.1.1 && git push origin v0.1.1`；包含 `-` 的预发布标签如 `v0.1.1-rc.1` 会自动标记为 Pre-release），工作流在全部 6 个平台编译与校验通过后自动创建或幂等更新对应 GitHub Release，附带自动生成的 Release Notes 与全部 7 个发布文件。
 
 ## 技术栈
 

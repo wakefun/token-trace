@@ -2539,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "token-trace"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "cpui",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "token-trace-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "token-trace-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bincode",
  "chrono",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "token-trace-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "rusqlite",

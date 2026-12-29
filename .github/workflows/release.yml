@@ -63,7 +63,7 @@ jobs:
             bin_name: token-trace
             asset_name: token-trace-macos-dual
             artifact_name: release-macos-dual
-            archive_type: tar.gz
+            archive_type: dmg
             native: true
             expected_arch: universal-pair
           - label: x86_64-unknown-linux-gnu
@@ -367,39 +367,22 @@ jobs:
             $zip.Dispose()
           }
 
-      - name: Package release archives (macOS x86_64 & aarch64)
+      - name: Package release disk images (macOS x86_64 & aarch64)
         if: matrix.os_name == 'macos'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          export COPYFILE_DISABLE=1
-          for spec in \
-            "x86_64-apple-darwin:token-trace-macos-x86_64.tar.gz" \
-            "aarch64-apple-darwin:token-trace-macos-aarch64.tar.gz"; do
-            target="${spec%%:*}"
-            asset_name="${spec##*:}"
-            bin="target/${target}/release/${{ matrix.bin_name }}"
-            stage="${RUNNER_TEMP}/pkg-${target}"
-            rm -rf "${stage}"
-            mkdir -p "${stage}"
-            cp "${bin}" "${stage}/${{ matrix.bin_name }}"
-            chmod 0755 "${stage}/${{ matrix.bin_name }}"
-            tar -C "${stage}" -czf "dist/${asset_name}" "${{ matrix.bin_name }}"
-            entries="$(tar -tzf "dist/${asset_name}")"
-            echo "Packaged ${asset_name} entries:"
-            printf '%s\n' "${entries}"
-            if [[ "${entries}" != "${{ matrix.bin_name }}" ]]; then
-              echo "::error::Expected single flat root entry '${{ matrix.bin_name }}' in ${asset_name}, got: ${entries}"
-              exit 1
-            fi
-            mode_line="$(tar -tzvf "dist/${asset_name}")"
-            echo "Packaged ${asset_name} metadata: ${mode_line}"
-            if [[ "${mode_line}" != -rwxr-xr-x* ]]; then
-              echo "::error::Expected mode 0755 (-rwxr-xr-x) on ${{ matrix.bin_name }} in ${asset_name}, got: ${mode_line}"
-              exit 1
-            fi
-          done
+          bash scripts/package-macos-dmg.sh \
+            x86_64-apple-darwin \
+            x86_64 \
+            "target/x86_64-apple-darwin/release/${{ matrix.bin_name }}" \
+            "dist/token-trace-macos-x86_64.dmg"
+          bash scripts/package-macos-dmg.sh \
+            aarch64-apple-darwin \
+            arm64 \
+            "target/aarch64-apple-darwin/release/${{ matrix.bin_name }}" \
+            "dist/token-trace-macos-aarch64.dmg"
 
       - name: Package release archive (Linux)
         if: matrix.os_name == 'linux'
@@ -458,8 +441,8 @@ jobs:
           expected=(
             "token-trace-linux-aarch64.tar.gz"
             "token-trace-linux-x86_64.tar.gz"
-            "token-trace-macos-aarch64.tar.gz"
-            "token-trace-macos-x86_64.tar.gz"
+            "token-trace-macos-aarch64.dmg"
+            "token-trace-macos-x86_64.dmg"
             "token-trace-windows-aarch64.zip"
             "token-trace-windows-x86_64.zip"
           )
@@ -543,8 +526,8 @@ jobs:
           assets=(
             dist/token-trace-linux-aarch64.tar.gz
             dist/token-trace-linux-x86_64.tar.gz
-            dist/token-trace-macos-aarch64.tar.gz
-            dist/token-trace-macos-x86_64.tar.gz
+            dist/token-trace-macos-aarch64.dmg
+            dist/token-trace-macos-x86_64.dmg
             dist/token-trace-windows-aarch64.zip
             dist/token-trace-windows-x86_64.zip
             dist/SHA256SUMS.txt
