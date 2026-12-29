@@ -5,6 +5,16 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "GitHub-hosted macOS runner label (builds both x86_64 & aarch64)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - "macos-15-intel"
+          - "macos-15"
+          - "macos-latest"
 
 permissions:
   contents: read
@@ -15,7 +25,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -23,57 +33,58 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-pc-windows-msvc
+          - label: x86_64-pc-windows-msvc
+            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             os: windows-latest
             os_name: windows
-            arch_name: x86_64
             bin_name: token-trace.exe
             asset_name: token-trace-windows-x86_64.zip
+            artifact_name: release-windows-x86_64
             archive_type: zip
             native: true
             expected_arch: "0x8664"
-          - target: aarch64-pc-windows-msvc
+          - label: aarch64-pc-windows-msvc
+            target: aarch64-pc-windows-msvc
+            targets: aarch64-pc-windows-msvc
             os: windows-latest
             os_name: windows
-            arch_name: aarch64
             bin_name: token-trace.exe
             asset_name: token-trace-windows-aarch64.zip
+            artifact_name: release-windows-aarch64
             archive_type: zip
             native: false
             expected_arch: "0xAA64"
-          - target: x86_64-apple-darwin
-            os: macos-latest
+          - label: macos-x86_64-and-aarch64
+            target: macos-dual
+            targets: x86_64-apple-darwin, aarch64-apple-darwin
+            os: ${{ inputs.macos_runner || 'macos-15-intel' }}
             os_name: macos
-            arch_name: x86_64
             bin_name: token-trace
-            asset_name: token-trace-macos-x86_64.tar.gz
-            archive_type: tar.gz
-            native: false
-            expected_arch: x86_64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            os_name: macos
-            arch_name: aarch64
-            bin_name: token-trace
-            asset_name: token-trace-macos-aarch64.tar.gz
+            asset_name: token-trace-macos-dual
+            artifact_name: release-macos-dual
             archive_type: tar.gz
             native: true
-            expected_arch: arm64
-          - target: x86_64-unknown-linux-gnu
+            expected_arch: universal-pair
+          - label: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             os_name: linux
-            arch_name: x86_64
             bin_name: token-trace
             asset_name: token-trace-linux-x86_64.tar.gz
+            artifact_name: release-linux-x86_64
             archive_type: tar.gz
             native: true
             expected_arch: "Advanced Micro Devices X86-64"
-          - target: aarch64-unknown-linux-gnu
+          - label: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             os_name: linux
-            arch_name: aarch64
             bin_name: token-trace
             asset_name: token-trace-linux-aarch64.tar.gz
+            artifact_name: release-linux-aarch64
             archive_type: tar.gz
             native: false
             expected_arch: AArch64
@@ -134,7 +145,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Verify Rust MSRV (>= 1.89)
         shell: bash
@@ -152,7 +163,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.label }}
 
       - name: Build release binary (Windows)
         if: matrix.os_name == 'windows'
@@ -164,14 +175,22 @@ jobs:
           cargo build --release --locked --bin token-trace --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build release binary (macOS & Linux)
-        if: matrix.os_name != 'windows'
+      - name: Build release binaries (macOS x86_64 & aarch64)
+        if: matrix.os_name == 'macos'
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ matrix.os_name }}" == "macos" ]]; then
-            export MACOSX_DEPLOYMENT_TARGET="11.0"
-          fi
+          export MACOSX_DEPLOYMENT_TARGET="11.0"
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            echo "=== Building token-trace for ${target} ==="
+            cargo build --release --locked --bin token-trace --target "${target}"
+          done
+
+      - name: Build release binary (Linux)
+        if: matrix.os_name == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
           if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
             unset PKG_CONFIG_ALLOW_CROSS
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
@@ -212,19 +231,23 @@ jobs:
             throw "Expected PE machine ${{ matrix.expected_arch }}, got $actualHex"
           }
 
-      - name: Verify Mach-O architecture header (macOS)
+      - name: Verify Mach-O architecture headers (macOS x86_64 & aarch64)
         if: matrix.os_name == 'macos'
         shell: bash
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          test -x "${bin}"
-          archs="$(lipo -archs "${bin}")"
-          echo "Mach-O lipo -archs: '${archs}' (expected: '${{ matrix.expected_arch }}')"
-          if [[ "${archs}" != "${{ matrix.expected_arch }}" ]]; then
-            echo "::error::Expected Mach-O arch '${{ matrix.expected_arch }}', got '${archs}'"
-            exit 1
-          fi
+          for spec in "x86_64-apple-darwin:x86_64" "aarch64-apple-darwin:arm64"; do
+            target="${spec%%:*}"
+            expected_arch="${spec##*:}"
+            bin="target/${target}/release/${{ matrix.bin_name }}"
+            test -x "${bin}"
+            archs="$(lipo -archs "${bin}")"
+            echo "Mach-O lipo -archs (${target}): '${archs}' (expected: '${expected_arch}')"
+            if [[ "${archs}" != "${expected_arch}" ]]; then
+              echo "::error::Expected Mach-O arch '${expected_arch}' for ${target}, got '${archs}'"
+              exit 1
+            fi
+          done
 
       - name: Verify ELF architecture header (Linux)
         if: matrix.os_name == 'linux'
@@ -272,8 +295,37 @@ jobs:
           }
           Write-Host "Native Windows smoke check passed (total_requests=$($parsed.total_requests))"
 
-      - name: Run native CLI smoke check (macOS & Linux)
-        if: matrix.native && matrix.os_name != 'windows'
+      - name: Run native CLI smoke check (macOS)
+        if: matrix.os_name == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          host_arch="$(uname -m)"
+          if [[ "${host_arch}" == "arm64" || "${host_arch}" == "aarch64" ]]; then
+            native_target="aarch64-apple-darwin"
+          elif [[ "${host_arch}" == "x86_64" ]]; then
+            native_target="x86_64-apple-darwin"
+          else
+            echo "::error::Unsupported macOS runner architecture: ${host_arch}"
+            exit 1
+          fi
+          bin="target/${native_target}/release/${{ matrix.bin_name }}"
+          out_file="${RUNNER_TEMP}/verify-local.json"
+          echo "Running native macOS smoke check on ${native_target} (host=${host_arch})..."
+          "${bin}" --verify-local --json > "${out_file}"
+          python3 - "${out_file}" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), "Expected JSON object from --verify-local --json"
+          assert "total_requests" in payload, "Missing 'total_requests' key in JSON output"
+          print(f"Native macOS smoke check passed (total_requests={payload['total_requests']})")
+          PY
+
+      - name: Run native CLI smoke check (Linux)
+        if: matrix.native && matrix.os_name == 'linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -288,7 +340,7 @@ jobs:
               payload = json.load(fh)
           assert isinstance(payload, dict), "Expected JSON object from --verify-local --json"
           assert "total_requests" in payload, "Missing 'total_requests' key in JSON output"
-          print(f"Native smoke check passed (total_requests={payload['total_requests']})")
+          print(f"Native Linux smoke check passed (total_requests={payload['total_requests']})")
           PY
 
       - name: Package release archive (Windows)
@@ -315,8 +367,42 @@ jobs:
             $zip.Dispose()
           }
 
-      - name: Package release archive (macOS & Linux)
-        if: matrix.archive_type == 'tar.gz'
+      - name: Package release archives (macOS x86_64 & aarch64)
+        if: matrix.os_name == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          export COPYFILE_DISABLE=1
+          for spec in \
+            "x86_64-apple-darwin:token-trace-macos-x86_64.tar.gz" \
+            "aarch64-apple-darwin:token-trace-macos-aarch64.tar.gz"; do
+            target="${spec%%:*}"
+            asset_name="${spec##*:}"
+            bin="target/${target}/release/${{ matrix.bin_name }}"
+            stage="${RUNNER_TEMP}/pkg-${target}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}"
+            cp "${bin}" "${stage}/${{ matrix.bin_name }}"
+            chmod 0755 "${stage}/${{ matrix.bin_name }}"
+            tar -C "${stage}" -czf "dist/${asset_name}" "${{ matrix.bin_name }}"
+            entries="$(tar -tzf "dist/${asset_name}")"
+            echo "Packaged ${asset_name} entries:"
+            printf '%s\n' "${entries}"
+            if [[ "${entries}" != "${{ matrix.bin_name }}" ]]; then
+              echo "::error::Expected single flat root entry '${{ matrix.bin_name }}' in ${asset_name}, got: ${entries}"
+              exit 1
+            fi
+            mode_line="$(tar -tzvf "dist/${asset_name}")"
+            echo "Packaged ${asset_name} metadata: ${mode_line}"
+            if [[ "${mode_line}" != -rwxr-xr-x* ]]; then
+              echo "::error::Expected mode 0755 (-rwxr-xr-x) on ${{ matrix.bin_name }} in ${asset_name}, got: ${mode_line}"
+              exit 1
+            fi
+          done
+
+      - name: Package release archive (Linux)
+        if: matrix.os_name == 'linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -326,7 +412,6 @@ jobs:
           mkdir -p "${stage}" dist
           cp "${bin}" "${stage}/${{ matrix.bin_name }}"
           chmod 0755 "${stage}/${{ matrix.bin_name }}"
-          export COPYFILE_DISABLE=1
           tar -C "${stage}" -czf "dist/${{ matrix.asset_name }}" "${{ matrix.bin_name }}"
           entries="$(tar -tzf "dist/${{ matrix.asset_name }}")"
           echo "Packaged tar.gz entries:"
@@ -345,8 +430,8 @@ jobs:
       - name: Upload target archive artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.asset_name }}
-          path: dist/${{ matrix.asset_name }}
+          name: ${{ matrix.artifact_name }}
+          path: dist/*
           if-no-files-found: error
           retention-days: 14
 

@@ -30,7 +30,7 @@ The release workflow SHALL compile the `token-trace` binary in locked, symbol-st
 - **THEN** downstream bundling and GitHub Release publication MUST NOT execute and no partial release assets are published
 
 ### Requirement: Compiled binary architecture and runtime smoke verification
-Before packaging any target archive, the workflow MUST inspect the compiled binary's executable header to confirm its machine architecture matches the target triple (`x86_64` vs `aarch64`) and SHALL execute a non-GUI CLI smoke check (`--verify-local --json`) on native host-matching targets (`x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, and `x86_64-unknown-linux-gnu`).
+Before packaging any target archive, the workflow MUST inspect the compiled binary's executable header to confirm its machine architecture matches the target triple (`x86_64` vs `aarch64`) and SHALL execute a non-GUI CLI smoke check (`--verify-local --json`) on native host-matching targets (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, and whichever macOS target matches the active macOS runner's CPU architecture).
 
 #### Scenario: Binary machine header matches target architecture across native and cross builds
 - **WHEN** a matrix leg finishes compiling `token-trace` for its assigned target triple
