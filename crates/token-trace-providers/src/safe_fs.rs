@@ -167,12 +167,11 @@ pub fn decode_file_uri_to_native_path(uri: &str) -> String {
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let drive = (bytes[0] as char).to_ascii_uppercase();
         let rest = &cleaned[1..];
-        let mut native = format!("{drive}{rest}");
-        #[cfg(windows)]
-        {
-            native = native.replace('/', "\\");
-        }
-        return native;
+        return if cfg!(windows) {
+            format!("{drive}{rest}").replace('/', "\\")
+        } else {
+            format!("{drive}{rest}")
+        };
     }
 
     if trimmed.starts_with("file:///") && !decoded.starts_with('/') {

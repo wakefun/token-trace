@@ -1,0 +1,485 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            os_name: windows
+            arch_name: x86_64
+            bin_name: token-trace.exe
+            asset_name: token-trace-windows-x86_64.zip
+            archive_type: zip
+            native: true
+            expected_arch: "0x8664"
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            os_name: windows
+            arch_name: aarch64
+            bin_name: token-trace.exe
+            asset_name: token-trace-windows-aarch64.zip
+            archive_type: zip
+            native: false
+            expected_arch: "0xAA64"
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            os_name: macos
+            arch_name: x86_64
+            bin_name: token-trace
+            asset_name: token-trace-macos-x86_64.tar.gz
+            archive_type: tar.gz
+            native: false
+            expected_arch: x86_64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            os_name: macos
+            arch_name: aarch64
+            bin_name: token-trace
+            asset_name: token-trace-macos-aarch64.tar.gz
+            archive_type: tar.gz
+            native: true
+            expected_arch: arm64
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            os_name: linux
+            arch_name: x86_64
+            bin_name: token-trace
+            asset_name: token-trace-linux-x86_64.tar.gz
+            archive_type: tar.gz
+            native: true
+            expected_arch: "Advanced Micro Devices X86-64"
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            os_name: linux
+            arch_name: aarch64
+            bin_name: token-trace
+            asset_name: token-trace-linux-aarch64.tar.gz
+            archive_type: tar.gz
+            native: false
+            expected_arch: AArch64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure MSVC ARM64 build tools are installed
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $arm64Path = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (-not $arm64Path) {
+            Write-Host "Microsoft.VisualStudio.Component.VC.Tools.ARM64 not found; installing via Visual Studio Installer..."
+            $vsInstallPath = & $vswhere -latest -products * -property installationPath
+            if (-not $vsInstallPath) {
+              throw "No Visual Studio installation found via vswhere.exe"
+            }
+            $installer = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\setup.exe"
+            if (-not (Test-Path $installer)) {
+              $installer = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vs_installer.exe"
+            }
+            if (-not (Test-Path $installer)) {
+              throw "Visual Studio Installer executable not found"
+            }
+            $proc = Start-Process -FilePath $installer -ArgumentList @(
+              "modify",
+              "--installPath", "`"$vsInstallPath`"",
+              "--add", "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+              "--quiet",
+              "--norestart",
+              "--nocache"
+            ) -Wait -PassThru
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+              throw "Visual Studio Installer failed with exit code $($proc.ExitCode)"
+            }
+            $arm64Path = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+            if (-not $arm64Path) {
+              throw "Microsoft.VisualStudio.Component.VC.Tools.ARM64 is still unavailable after installation"
+            }
+          }
+          Write-Host "Verified Microsoft.VisualStudio.Component.VC.Tools.ARM64 at: $arm64Path"
+
+      - name: Install Linux ARM64 cross-compilation toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Verify Rust MSRV (>= 1.89)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc_ver="$(rustc --version | awk '{print $2}')"
+          echo "Detected rustc version: ${rustc_ver}"
+          IFS='.' read -r major minor _ <<< "${rustc_ver}"
+          minor="${minor%%[^0-9]*}"
+          if (( major < 1 || (major == 1 && minor < 89) )); then
+            echo "::error::rustc ${rustc_ver} does not satisfy workspace MSRV >= 1.89"
+            exit 1
+          fi
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary (Windows)
+        if: matrix.os_name == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:VCINSTALLDIR -ErrorAction SilentlyContinue
+          Remove-Item Env:LIB -ErrorAction SilentlyContinue
+          cargo build --release --locked --bin token-trace --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binary (macOS & Linux)
+        if: matrix.os_name != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.os_name }}" == "macos" ]]; then
+            export MACOSX_DEPLOYMENT_TARGET="11.0"
+          fi
+          if [[ "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
+            unset PKG_CONFIG_ALLOW_CROSS
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
+            export CC_aarch64_unknown_linux_gnu="aarch64-linux-gnu-gcc"
+            export AR_aarch64_unknown_linux_gnu="aarch64-linux-gnu-ar"
+          fi
+          cargo build --release --locked --bin token-trace --target "${{ matrix.target }}"
+
+      - name: Verify PE32+ machine architecture header (Windows)
+        if: matrix.os_name == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          if (-not (Test-Path $bin)) {
+            throw "Compiled binary not found: $bin"
+          }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $bin))
+          if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Invalid DOS MZ header in $bin"
+          }
+          $peOffset = [System.BitConverter]::ToUInt32($bytes, 0x3C)
+          if ($peOffset + 26 -gt $bytes.Length) {
+            throw "Invalid PE header offset ($peOffset) in $bin"
+          }
+          if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0x00 -or $bytes[$peOffset + 3] -ne 0x00) {
+            throw "Invalid PE signature in $bin"
+          }
+          $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          $optMagic = [System.BitConverter]::ToUInt16($bytes, $peOffset + 24)
+          $actualHex = "0x{0:X4}" -f $machine
+          $optHex = "0x{0:X4}" -f $optMagic
+          Write-Host "PE header verified: OptionalMagic=$optHex, Machine=$actualHex (expected PE32+ 0x020B, Machine=${{ matrix.expected_arch }})"
+          if ($optMagic -ne 0x020B) {
+            throw "Expected PE32+ optional header (0x020B), got $optHex"
+          }
+          if ($actualHex -ne "${{ matrix.expected_arch }}") {
+            throw "Expected PE machine ${{ matrix.expected_arch }}, got $actualHex"
+          }
+
+      - name: Verify Mach-O architecture header (macOS)
+        if: matrix.os_name == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          test -x "${bin}"
+          archs="$(lipo -archs "${bin}")"
+          echo "Mach-O lipo -archs: '${archs}' (expected: '${{ matrix.expected_arch }}')"
+          if [[ "${archs}" != "${{ matrix.expected_arch }}" ]]; then
+            echo "::error::Expected Mach-O arch '${{ matrix.expected_arch }}', got '${archs}'"
+            exit 1
+          fi
+
+      - name: Verify ELF architecture header (Linux)
+        if: matrix.os_name == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          test -x "${bin}"
+          header="$(LC_ALL=C readelf -h "${bin}")"
+          echo "${header}"
+          elf_class="$(printf '%s\n' "${header}" | awk -F: '/^[[:space:]]*Class:/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}')"
+          machine="$(printf '%s\n' "${header}" | awk -F: '/^[[:space:]]*Machine:/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}')"
+          echo "ELF Class='${elf_class}', Machine='${machine}' (expected: ELF64, '${{ matrix.expected_arch }}')"
+          if [[ "${elf_class}" != "ELF64" ]]; then
+            echo "::error::Expected ELF64 binary, got '${elf_class}'"
+            exit 1
+          fi
+          if [[ "${machine}" != "${{ matrix.expected_arch }}" ]]; then
+            echo "::error::Expected ELF Machine '${{ matrix.expected_arch }}', got '${machine}'"
+            exit 1
+          fi
+
+      - name: Run native CLI smoke check (Windows)
+        if: matrix.native && matrix.os_name == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          $outFile = Join-Path $env:RUNNER_TEMP "verify-local.json"
+          $errFile = Join-Path $env:RUNNER_TEMP "verify-local.stderr.txt"
+          $proc = Start-Process -FilePath (Resolve-Path $bin) -ArgumentList "--verify-local", "--json" -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path $errFile) {
+              Get-Content -Raw -Path $errFile | Write-Host
+            }
+            throw "Native smoke check failed with exit code $($proc.ExitCode)"
+          }
+          $raw = Get-Content -Raw -Path $outFile
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            throw "Native smoke check produced empty output"
+          }
+          $parsed = $raw | ConvertFrom-Json
+          if ($null -eq $parsed.total_requests) {
+            throw "Native smoke check JSON missing 'total_requests' field"
+          }
+          Write-Host "Native Windows smoke check passed (total_requests=$($parsed.total_requests))"
+
+      - name: Run native CLI smoke check (macOS & Linux)
+        if: matrix.native && matrix.os_name != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          out_file="${RUNNER_TEMP}/verify-local.json"
+          "${bin}" --verify-local --json > "${out_file}"
+          python3 - "${out_file}" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              payload = json.load(fh)
+          assert isinstance(payload, dict), "Expected JSON object from --verify-local --json"
+          assert "total_requests" in payload, "Missing 'total_requests' key in JSON output"
+          print(f"Native smoke check passed (total_requests={payload['total_requests']})")
+          PY
+
+      - name: Package release archive (Windows)
+        if: matrix.archive_type == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "dist/${{ matrix.asset_name }}"
+          if (Test-Path $archive) {
+            Remove-Item -Force $archive
+          }
+          Compress-Archive -Path $bin -DestinationPath $archive -CompressionLevel Optimal
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $archive))
+          try {
+            $entries = @($zip.Entries | ForEach-Object { $_.FullName })
+            Write-Host "Packaged zip entries: $($entries -join ', ')"
+            if ($entries.Count -ne 1 -or $entries[0] -ne "${{ matrix.bin_name }}") {
+              throw "Expected single flat root entry '${{ matrix.bin_name }}', got: $($entries -join ', ')"
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Package release archive (macOS & Linux)
+        if: matrix.archive_type == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          stage="${RUNNER_TEMP}/pkg-${{ matrix.target }}"
+          rm -rf "${stage}"
+          mkdir -p "${stage}" dist
+          cp "${bin}" "${stage}/${{ matrix.bin_name }}"
+          chmod 0755 "${stage}/${{ matrix.bin_name }}"
+          export COPYFILE_DISABLE=1
+          tar -C "${stage}" -czf "dist/${{ matrix.asset_name }}" "${{ matrix.bin_name }}"
+          entries="$(tar -tzf "dist/${{ matrix.asset_name }}")"
+          echo "Packaged tar.gz entries:"
+          printf '%s\n' "${entries}"
+          if [[ "${entries}" != "${{ matrix.bin_name }}" ]]; then
+            echo "::error::Expected single flat root entry '${{ matrix.bin_name }}', got: ${entries}"
+            exit 1
+          fi
+          mode_line="$(tar -tzvf "dist/${{ matrix.asset_name }}")"
+          echo "Packaged tar.gz metadata: ${mode_line}"
+          if [[ "${mode_line}" != -rwxr-xr-x* ]]; then
+            echo "::error::Expected mode 0755 (-rwxr-xr-x) on ${{ matrix.bin_name }}, got: ${mode_line}"
+            exit 1
+          fi
+
+      - name: Upload target archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+          retention-days: 14
+
+  bundle:
+    name: Bundle & Verify Checksums
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download target release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify archive completeness and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+
+          expected=(
+            "token-trace-linux-aarch64.tar.gz"
+            "token-trace-linux-x86_64.tar.gz"
+            "token-trace-macos-aarch64.tar.gz"
+            "token-trace-macos-x86_64.tar.gz"
+            "token-trace-windows-aarch64.zip"
+            "token-trace-windows-x86_64.zip"
+          )
+
+          for asset in "${expected[@]}"; do
+            if [[ ! -s "${asset}" ]]; then
+              echo "::error::Missing or empty expected release archive: ${asset}"
+              exit 1
+            fi
+          done
+
+          mapfile -t actual < <(LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          if [[ "${#actual[@]}" -ne "${#expected[@]}" ]]; then
+            echo "::error::Expected exactly ${#expected[@]} archives, found ${#actual[@]}: ${actual[*]}"
+            exit 1
+          fi
+          for i in "${!expected[@]}"; do
+            if [[ "${actual[$i]}" != "${expected[$i]}" ]]; then
+              echo "::error::Archive mismatch at index ${i}: expected '${expected[$i]}', found '${actual[$i]}'"
+              exit 1
+            fi
+          done
+
+          LC_ALL=C sha256sum "${expected[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload consolidated release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: token-trace-release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish GitHub Release
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download consolidated release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: token-trace-release-assets
+          path: dist
+
+      - name: Verify checksums and tag version
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          tag="${GITHUB_REF_NAME}"
+          tag_version="${tag#v}"
+          cargo_version="$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as fh:
+              data = tomllib.load(fh)
+          print(data["workspace"]["package"]["version"])
+          PY
+          )"
+          echo "Release tag '${tag}' (version '${tag_version}') vs Cargo.toml workspace version '${cargo_version}'"
+          if [[ "${tag_version}" != "${cargo_version}" ]]; then
+            echo "::warning::Tag '${tag}' (${tag_version}) differs from [workspace.package].version (${cargo_version}) in Cargo.toml"
+          fi
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          assets=(
+            dist/token-trace-linux-aarch64.tar.gz
+            dist/token-trace-linux-x86_64.tar.gz
+            dist/token-trace-macos-aarch64.tar.gz
+            dist/token-trace-macos-x86_64.tar.gz
+            dist/token-trace-windows-aarch64.zip
+            dist/token-trace-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+          )
+
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "GitHub Release ${tag} already exists; uploading assets with --clobber..."
+            gh release upload "${tag}" "${assets[@]}" --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            create_args=(
+              "${tag}"
+              "${assets[@]}"
+              --repo "${GITHUB_REPOSITORY}"
+              --verify-tag
+              --title "${tag}"
+              --generate-notes
+            )
+            if [[ "${tag}" == *-* ]]; then
+              create_args+=(--prerelease)
+            fi
+            echo "Creating GitHub Release ${tag}..."
+            gh release create "${create_args[@]}"
+          fi
