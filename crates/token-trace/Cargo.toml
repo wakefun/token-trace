@@ -1,0 +1,18 @@
+[package]
+name = "token-trace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+cpui.workspace = true
+serde_json.workspace = true
+token-trace-core.workspace = true
+token-trace-engine.workspace = true
+token-trace-providers.workspace = true
+
+[dev-dependencies]
+cpui-test.workspace = true
+tempfile.workspace = true

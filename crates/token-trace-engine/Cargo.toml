@@ -1,0 +1,20 @@
+[package]
+name = "token-trace-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode.workspace = true
+chrono.workspace = true
+notify.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+token-trace-core.workspace = true
+token-trace-providers.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true

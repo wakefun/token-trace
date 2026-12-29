@@ -1,3 +1,25 @@
 # Local OpenSpec Auto subagent model configuration
 .openspec-auto.yaml
 .openspec-auto.yml
+
+# Rust build artifacts
+/target
+
+# Local environment & secret files
+.env
+.env.*
+!.env.example
+
+# Local SQLite / telemetry / debug dumps
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+
+

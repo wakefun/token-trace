@@ -1,0 +1,386 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use rayon::prelude::*;
+use token_trace_core::{
+    AnalyticsSnapshot, HarnessId, RawRequestRecord, ScanStats, SessionMetadata, SubSource,
+    build_snapshot,
+};
+use token_trace_providers::{
+    DiscoveredRoot, DiscoveredSource, ProviderRegistry, SourceParseOutput, StagingBudget,
+    canonical_path_clean, default_provider_registry, sweep_stale_staging_dirs,
+};
+
+use crate::cache::{CachedSourceEntry, DiskIndexCache};
+use crate::settings::default_app_data_dir;
+
+/// Incremental indexing progress phase reported to the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexPhase {
+    Discovering,
+    HydratingCache,
+    Parsing,
+    Finalizing,
+    Ready,
+}
+
+/// Progress update emitted during indexing scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineProgress {
+    pub phase: IndexPhase,
+    pub total_sources: usize,
+    pub processed_sources: usize,
+    pub cached_sources: usize,
+    pub parsed_sources: usize,
+}
+
+/// Configuration for a `ScanCoordinator`.
+#[derive(Debug, Clone)]
+pub struct ScanConfig {
+    pub cache_dir: PathBuf,
+    pub custom_paths: Vec<PathBuf>,
+    /// When `false` (used in isolated tests), skips auto-discovering host default directories
+    /// and scans strictly `custom_paths`.
+    pub include_default_roots: bool,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        Self {
+            cache_dir: default_app_data_dir(),
+            custom_paths: Vec::new(),
+            include_default_roots: true,
+        }
+    }
+}
+
+/// Incremental parallel scan coordinator managing disk-cache hydration, `rayon` dirty-file parsing,
+/// deduplication, and `Arc<AnalyticsSnapshot>` construction.
+pub struct ScanCoordinator {
+    registry: Arc<ProviderRegistry>,
+    cache: DiskIndexCache,
+    config: ScanConfig,
+    last_roots: Vec<DiscoveredRoot>,
+    last_sources: Vec<DiscoveredSource>,
+    swept_staging: bool,
+}
+
+impl ScanCoordinator {
+    pub fn new(config: ScanConfig) -> Self {
+        Self::with_registry(Arc::new(default_provider_registry()), config)
+    }
+
+    pub fn with_registry(registry: Arc<ProviderRegistry>, config: ScanConfig) -> Self {
+        let cache_path = DiskIndexCache::index_file_path(&config.cache_dir);
+        let cache = DiskIndexCache::load(&cache_path);
+        Self {
+            registry,
+            cache,
+            config,
+            last_roots: Vec::new(),
+            last_sources: Vec::new(),
+            swept_staging: false,
+        }
+    }
+
+    pub fn config(&self) -> &ScanConfig {
+        &self.config
+    }
+
+    pub fn update_custom_paths(&mut self, custom_paths: Vec<PathBuf>) {
+        self.config.custom_paths = custom_paths;
+    }
+
+    pub fn reset_cache(&mut self) -> std::io::Result<()> {
+        let cache_path = DiskIndexCache::index_file_path(&self.config.cache_dir);
+        self.cache.reset(&cache_path)
+    }
+
+    pub fn last_roots(&self) -> &[DiscoveredRoot] {
+        &self.last_roots
+    }
+
+    pub fn last_sources(&self) -> &[DiscoveredSource] {
+        &self.last_sources
+    }
+
+    /// Executes an incremental scan: unchanged files reuse cached `SourceParseOutput` entries
+    /// without opening SQLite DBs; new/modified files are parsed in parallel via `rayon`.
+    pub fn run_incremental_scan<F>(&mut self, on_progress: F) -> Arc<AnalyticsSnapshot>
+    where
+        F: Fn(EngineProgress) + Send + Sync,
+    {
+        let start = Instant::now();
+        if !self.swept_staging {
+            sweep_stale_staging_dirs();
+            self.swept_staging = true;
+        }
+
+        on_progress(EngineProgress {
+            phase: IndexPhase::Discovering,
+            total_sources: 0,
+            processed_sources: 0,
+            cached_sources: 0,
+            parsed_sources: 0,
+        });
+
+        let mut all_roots: Vec<DiscoveredRoot> = Vec::new();
+        let mut detected_harnesses: HashSet<HarnessId> = HashSet::new();
+        let mut all_sources: Vec<DiscoveredSource> = Vec::new();
+
+        for provider in self.registry.active_providers() {
+            let roots = if self.config.include_default_roots {
+                provider.discover_roots(&self.config.custom_paths)
+            } else {
+                self.config
+                    .custom_paths
+                    .iter()
+                    .filter(|p| p.is_dir())
+                    .map(|p| DiscoveredRoot {
+                        harness: provider.harness_id(),
+                        sub_source: SubSource::Custom,
+                        root_path: canonical_path_clean(p),
+                    })
+                    .collect()
+            };
+
+            if !roots.is_empty() {
+                detected_harnesses.insert(provider.harness_id());
+            }
+
+            let sources = provider.discover_sources(&roots);
+            all_roots.extend(roots);
+            all_sources.extend(sources);
+        }
+
+        self.last_roots = all_roots;
+
+        let total_sources = all_sources.len();
+        let mut dirty_sources: Vec<&DiscoveredSource> = Vec::new();
+        let mut active_keys: HashSet<String> = HashSet::with_capacity(total_sources);
+        let mut cached_sources = 0usize;
+
+        for src in &all_sources {
+            active_keys.insert(src.canonical_path.clone());
+            let hit = self
+                .cache
+                .entries
+                .get(&src.canonical_path)
+                .is_some_and(|e| e.harness == src.harness && e.fingerprint == src.fingerprint);
+            if hit {
+                cached_sources += 1;
+            } else {
+                dirty_sources.push(src);
+            }
+        }
+
+        on_progress(EngineProgress {
+            phase: IndexPhase::HydratingCache,
+            total_sources,
+            processed_sources: cached_sources,
+            cached_sources,
+            parsed_sources: 0,
+        });
+
+        let parsed_count = dirty_sources.len();
+        let staged_counter = AtomicUsize::new(0);
+        let failed_counter = AtomicUsize::new(0);
+        let progress_counter = AtomicUsize::new(cached_sources);
+        let staging_budget = StagingBudget::default_scan_budget();
+
+        let parsed_entries: Vec<(String, CachedSourceEntry)> = if dirty_sources.is_empty() {
+            Vec::new()
+        } else {
+            on_progress(EngineProgress {
+                phase: IndexPhase::Parsing,
+                total_sources,
+                processed_sources: cached_sources,
+                cached_sources,
+                parsed_sources: 0,
+            });
+
+            dirty_sources
+                .par_iter()
+                .filter_map(|src| {
+                    let provider = self.registry.provider(src.harness)?;
+                    let output = provider.parse_source(src, Some(&staging_budget));
+                    if output.was_staged {
+                        staged_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !output.failed_db_conversations.is_empty() {
+                        failed_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let done = progress_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if done.is_multiple_of(16) || done == total_sources {
+                        on_progress(EngineProgress {
+                            phase: IndexPhase::Parsing,
+                            total_sources,
+                            processed_sources: done,
+                            cached_sources,
+                            parsed_sources: done.saturating_sub(cached_sources),
+                        });
+                    }
+                    Some((
+                        src.canonical_path.clone(),
+                        CachedSourceEntry {
+                            harness: src.harness,
+                            fingerprint: src.fingerprint,
+                            output,
+                        },
+                    ))
+                })
+                .collect()
+        };
+
+        // Prune removed files and insert updated entries into cache
+        let pre_len = self.cache.entries.len();
+        self.cache.entries.retain(|k, _| active_keys.contains(k));
+        let pruned = self.cache.entries.len() != pre_len;
+
+        let mut cache_mutated = pruned || !parsed_entries.is_empty();
+        for (key, entry) in parsed_entries {
+            self.cache.entries.insert(key, entry);
+        }
+
+        let cache_path = DiskIndexCache::index_file_path(&self.config.cache_dir);
+        if !cache_mutated && !self.cache.loaded_from_disk && !self.cache.entries.is_empty() {
+            cache_mutated = true;
+        }
+        let mut diagnostics: Vec<String> = Vec::new();
+        if cache_mutated {
+            if let Err(err) = self.cache.save_atomic(&cache_path) {
+                diagnostics.push(format!(
+                    "Failed persisting incremental index cache {}: {err}",
+                    cache_path.display()
+                ));
+            } else {
+                self.cache.loaded_from_disk = true;
+            }
+        }
+
+        on_progress(EngineProgress {
+            phase: IndexPhase::Finalizing,
+            total_sources,
+            processed_sources: total_sources,
+            cached_sources,
+            parsed_sources: parsed_count,
+        });
+
+        // Finalize & deduplicate per provider in deterministic key order
+        let mut sorted_keys: Vec<&String> = self.cache.entries.keys().collect();
+        sorted_keys.sort();
+
+        let mut merged_requests: Vec<RawRequestRecord> = Vec::new();
+        let mut merged_sessions: HashMap<String, SessionMetadata> = HashMap::new();
+
+        for provider in self.registry.active_providers() {
+            let hid = provider.harness_id();
+            let outputs: Vec<&SourceParseOutput> = sorted_keys
+                .iter()
+                .filter_map(|k| self.cache.entries.get(*k))
+                .filter(|e| e.harness == hid)
+                .map(|e| &e.output)
+                .collect();
+            let finalized = provider.finalize_and_deduplicate(&outputs);
+            merged_requests.extend(finalized.requests);
+            for (cid, sess) in finalized.sessions {
+                merged_sessions.insert(cid, sess);
+            }
+            diagnostics.extend(finalized.diagnostics);
+        }
+
+        self.last_sources = all_sources;
+
+        let duration_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let scan_stats = ScanStats {
+            duration_ms,
+            total_sources,
+            cached_sources,
+            parsed_sources: parsed_count,
+            failed_sources: failed_counter.load(Ordering::Relaxed),
+            staged_wal_sources: staged_counter.load(Ordering::Relaxed),
+            warm_cache_hit: parsed_count == 0 && cached_sources > 0,
+        };
+
+        let snapshot = Arc::new(build_snapshot(
+            merged_requests,
+            merged_sessions,
+            &detected_harnesses,
+            scan_stats,
+            diagnostics,
+        ));
+
+        on_progress(EngineProgress {
+            phase: IndexPhase::Ready,
+            total_sources,
+            processed_sources: total_sources,
+            cached_sources,
+            parsed_sources: parsed_count,
+        });
+
+        snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use token_trace_providers::proto_wire::encode;
+
+    fn write_sample_conv_db(path: &std::path::Path, tokens: u64) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        let mut usage = Vec::new();
+        encode::push_varint_field(&mut usage, 2, tokens);
+        encode::push_varint_field(&mut usage, 3, 250);
+        encode::push_varint_field(&mut usage, 5, 4000);
+        let mut chat = Vec::new();
+        encode::push_bytes_field(&mut chat, 4, &usage);
+        encode::push_string_field(&mut chat, 21, "Gemini Neon (XHigh)");
+        let mut g = Vec::new();
+        encode::push_bytes_field(&mut g, 1, &chat);
+        conn.execute("INSERT OR REPLACE INTO gen_metadata VALUES (0, ?1)", [&g])
+            .unwrap();
+    }
+
+    #[test]
+    fn warm_reload_skips_sqlite_reparsing_for_unchanged_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data_root = workspace.path().join("antigravity_root");
+        let cache_dir = workspace.path().join("cache");
+        std::fs::create_dir_all(data_root.join("conversations")).unwrap();
+
+        write_sample_conv_db(&data_root.join("conversations/c1.db"), 1000);
+        write_sample_conv_db(&data_root.join("conversations/c2.db"), 2000);
+
+        let cfg = ScanConfig {
+            cache_dir: cache_dir.clone(),
+            custom_paths: vec![data_root.clone()],
+            include_default_roots: false,
+        };
+
+        // Cold scan: parses both DBs and persists index-v1.bin
+        let mut cold_coord = ScanCoordinator::new(cfg.clone());
+        let snap1 = cold_coord.run_incremental_scan(|_| {});
+        assert_eq!(snap1.requests.len(), 2);
+        assert_eq!(snap1.scan_stats.parsed_sources, 2);
+        assert_eq!(snap1.scan_stats.cached_sources, 0);
+        assert!(!snap1.scan_stats.warm_cache_hit);
+
+        // Warm scan with fresh coordinator instance loading disk cache: 0 files parsed!
+        let mut warm_coord = ScanCoordinator::new(cfg);
+        let snap2 = warm_coord.run_incremental_scan(|_| {});
+        assert_eq!(snap2.requests.len(), 2);
+        assert_eq!(snap2.scan_stats.parsed_sources, 0);
+        assert_eq!(snap2.scan_stats.cached_sources, 2);
+        assert!(snap2.scan_stats.warm_cache_hit);
+    }
+}

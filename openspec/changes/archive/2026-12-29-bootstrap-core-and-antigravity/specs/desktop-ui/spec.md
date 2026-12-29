@@ -1,0 +1,84 @@
+# Spec Delta
+
+## Purpose
+
+Defines the native Chinese-first desktop user interface, multi-harness navigation and 25-harness catalog view, global cross-filtering, Statistics Overview (`数据概览`) dashboard, virtualized Request Trace (`请求追踪`) table, slide-over Request Detail Inspector, export workflows, and actionable empty states.
+
+## ADDED Requirements
+
+### Requirement: Native shell, Chinese-first typography, themes, unit toggle, and settings
+The desktop application SHALL render an integrated native titlebar window with `zh-CN` typography, tabular numeric alignment across all metrics and table cells, instant Dark/Light theme switching, a compact number unit toggle (`K/M` vs `万/亿`), and a Settings dialog for managing custom scan paths and resetting the local index cache.
+
+#### Scenario: User switches compact number formatting and theme live
+- **WHEN** the user toggles the compact unit setting from `K/M` to `万/亿` and switches from Dark to Light theme
+- **THEN** all KPI figures, chart axes, and table summary counts immediately re-render using `万/亿` with tabular numeral alignment in the Light theme palette
+
+### Requirement: Multi-harness sidebar and 25-harness catalog sheet
+The left sidebar SHALL display `全部 Harness` alongside detected active harnesses (`已检测 Harness`, showing `Google Antigravity` with `Desktop`/`CLI` sub-source counts and live request/token badges) and a `支持列表 (1 / 25)` modal/sheet grouping all 25 `README.md` harnesses by category without rendering 24 inactive buttons in the main sidebar.
+
+#### Scenario: User inspects full 25-harness support catalog
+- **WHEN** the user opens `支持列表 (1 / 25)` from the sidebar
+- **THEN** a modal or sheet lists all 25 harnesses under `CLI 与终端 AI Harness`, `AI IDE 与桌面客户端`, and `IDE 扩展与插件 Harness`, highlighting `Google Antigravity` as active and the other 24 as planned
+
+### Requirement: Global filter bar, live watcher status, and removable cross-filter chips
+The top filter bar SHALL synchronize filters across all tabs for time range (`今日`, `24小时`, `昨日`, `7天`, `30天`, `全部`), scope (`全部`, `主会话`, `子代理`, `上下文压缩`, `错误/重试`, `缓存异常`, `路由异动`), Model, Project/Workspace, and keyword search, displaying a live watch status pill, a manual Refresh trigger, and individually removable Cross-Filter Chips.
+
+#### Scenario: Removing a cross-filter chip updates both Overview and Requests
+- **WHEN** multiple filters are active (e.g., `7天`, model `Gemini Neon (XHigh)`, and project `token-trace`) and the user clicks remove on the model chip
+- **THEN** the model constraint clears immediately while preserving `7天` and `token-trace` across both `数据概览` and `请求追踪`
+
+### Requirement: Statistics Overview KPI cards, sparklines, and token composition bar
+The `数据概览` tab SHALL display four KPI summary cards each with a 32-bucket area sparkline (`请求次数` with success/error/retry counts, `累计 Token` with input/output split and cache hit rate, `生成速度 & TTFT` with Avg/Peak `tok/s` and `P50`/`P90` TTFT, and `预估等效费用 & 缓存节省` with active session/subagent counts) plus a stacked Token Composition bar (`缓存读取`, `未缓存输入`, `思考 Token`, `可见输出`).
+
+#### Scenario: Overview reflects exact token composition proportions
+- **WHEN** the filtered dataset includes cached input, uncached input, thinking tokens, and visible response tokens
+- **THEN** the stacked Token Composition bar renders four proportional segments whose sum equals `100%` of `total_tokens` without double-counting thinking tokens
+
+### Requirement: Interactive time-series trend, 371-cell heatmap, and model health timeline
+The `数据概览` tab SHALL render an interactive time-series trend chart and 371-cell daily activity heatmap supporting metric switching (`Token` / `请求` / `费用`), hover tooltips, and click-to-filter drill-down, accompanied by a 32-slice Model Health Timeline showing per-slice success, error, or idle status and success rate `%` for top active models.
+
+#### Scenario: Hovering and clicking an activity cell drills down into that time slice
+- **WHEN** the user hovers over a bucket on the trend chart or 371-cell heatmap and clicks it
+- **THEN** a tooltip previews the bucket's local date/time and metrics on hover, and clicking applies a cross-filter chip scoping the view to that period
+
+### Requirement: Model share, project usage cards, and expandable routing-variant table
+The `数据概览` tab SHALL present Model Share and Project/Workspace distribution cards (with disambiguated `parent/name` labels, 28-bucket project activity micro-heatmaps, and click-to-cross-filter navigation) and a Model Statistics Breakdown Table (`模型`, `请求数`, `总 Token`, `缓存命中率`, `预估费用`, `平均 TTFT`, `平均速度`, `峰值速度`) with expandable `↳ responseModel` routing variant sub-rows.
+
+#### Scenario: Expanding a model row reveals actual `responseModel` variant metrics
+- **WHEN** a requested model row in the Model Statistics Breakdown Table has routed across multiple `responseModel` variants and the user clicks to expand it
+- **THEN** indented `↳ <responseModel>` child rows appear underneath displaying each variant's exact request count, token total, cache hit rate, TTFT, and throughput
+
+### Requirement: Virtualized Request Trace List with stable selection across live updates
+The `请求追踪` tab SHALL render a virtualized, sortable, resizable table capable of `50,000+` rows with columns for `时间`, `会话 / 项目` (`子代理:<type>` / `压缩` badges), `模型` (`App`/`CLI` and `↳ responseModel` / `异族返回` / `⇄` badges), `状态` (`↻N`), `速度 / TTFT`, `未缓存输入`, `缓存读取`, `缓存命中率` (`缓存清空`/`骤降`/`未命中` badges), `输出 (含思考)`, and `预估费用`, supporting `↑`/`↓`/`Enter`/`Esc` keyboard navigation.
+
+#### Scenario: Live background refresh preserves selected request row
+- **WHEN** the user has selected a specific request row in `请求追踪` and a live file-watcher update prepends newer requests to the snapshot
+- **THEN** selection remains anchored to the same request's `event_id` rather than shifting to an unrelated row at the old numeric index
+
+### Requirement: Slide-over Request Detail Inspector token, context, and timing forensics
+Selecting a request (via click or `Enter`) SHALL open a right-side slide-over detail sheet displaying exact comma-formatted token counts (`Uncached Input`, `Cache Read`, `Thinking`, `Visible Output`, `Total Output`, `Grand Total`) with a visual bar, Context Window usage (`Used / Max` and category groups), and Timing forensics (`TTFT`, `Streaming`, `Total`, `Stream tok/s`, `Whole tok/s`, and `Buffered Tail Flush` indicator).
+
+#### Scenario: Detail sheet exposes exact unrounded tokens and buffered-tail timing
+- **WHEN** the user selects a request row whose generation triggered the buffered-tail guard
+- **THEN** the right-side detail sheet opens showing exact comma-separated raw token counts, context window utilization, both `Stream tok/s` and `Whole tok/s`, and the `Buffered Tail Flush` indicator
+
+### Requirement: Slide-over Request Detail Inspector diagnostics, provenance, and navigation
+The slide-over Request Detail Inspector SHALL display routing classification details, cache-anomaly diagnostic explanations, error and retry error messages, session and workspace provenance (`Title`, `Conversation ID` with Copy, `Subagent Type` with one-click `过滤父会话`, `Workspace Path` and Git branch, `Source File Path` with Copy), and Prev/Next request stepping controls.
+
+#### Scenario: User jumps from subagent request detail to parent conversation filter
+- **WHEN** the user inspects a subagent request in the slide-over detail sheet and clicks `过滤父会话`
+- **THEN** the active filter updates to show the parent cascade/conversation and its associated requests
+
+### Requirement: Filtered CSV and JSON request export
+The application SHALL allow exporting the currently filtered and sorted request dataset to UTF-8 CSV or JSON files containing full raw token fields, timing durations, throughput, cache hit rate and anomaly tags, model routing fields, cost estimates, session/subagent IDs, and workspace provenance.
+
+#### Scenario: Exporting filtered slice writes matching records only
+- **WHEN** active filters narrow the dataset to `42` requests and the user exports to CSV or JSON
+- **THEN** the written export file contains exactly those `42` filtered requests in the active sort order with exact unrounded numeric fields
+
+### Requirement: Four distinct empty and loading states
+The UI MUST distinguish and render four dedicated non-blank states with direct recovery actions: (1) initial background indexing progress, (2) active Harness not detected with a custom scan path action, (3) zero requests in the selected time range with one-click `30天` / `全部` buttons, and (4) zero matches for active filters with a one-click `重置筛选` action.
+
+#### Scenario: Empty today window offers one-click expansion when historical data exists
+- **WHEN** local Antigravity history contains older requests but zero requests fall within `今日`
+- **THEN** the view displays the empty time-range state with one-click buttons to switch to `30天` or `全部` rather than claiming no harness is installed
