@@ -1,0 +1,27 @@
+# Local model routing configuration for openspec-auto.
+#
+# Usage:
+#   1. Copy this file to your workspace root as `.openspec-auto.yaml` (or `.openspec-auto.yml`).
+#   2. Ensure `.openspec-auto.yaml` / `.openspec-auto.yml` is listed in `.gitignore` or `.git/info/exclude`
+#      so personal model preferences are not committed.
+#
+# Resolution priority per role:
+#   models.<role> -> models.default -> inherit
+# - Missing file/keys or `inherit`: silently uses `inherit` (the orchestrator's active model).
+# - Explicit non-`inherit` value unsupported/unavailable in the active host runtime:
+#   falls back to `inherit` without failing and prints a brief one-line notice.
+#
+# Practical tuning tip:
+#   Keep reasoning- and audit-heavy roles (`planner`, `implementer`, `reviewer`) on `inherit` or `pro`,
+#   and route `explorer` / `archiver` to `flash` (or `pro` for `explorer` on large multi-change codebases).
+
+models:
+  default: inherit
+
+  # Per-role overrides (use model aliases or names supported by your host runtime,
+  # e.g., inherit, pro, flash, flash_lite, or a host-specific model display name):
+  explorer: inherit      # One-shot codebase/spec reconnaissance & decomposition signals (e.g., flash or pro)
+  planner: inherit       # Planning & artifact revisions (e.g., pro or inherit)
+  implementer: inherit   # Sequential task implementation & review (e.g., pro or inherit)
+  reviewer: inherit      # Gate 2 independent pre-archive OpenSpec compliance audit (e.g., pro or inherit)
+  archiver: inherit      # Delta spec sync & change archiving (e.g., flash or inherit)
