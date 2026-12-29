@@ -23,7 +23,7 @@
 
 - [ ] Claude Code
 - [ ] Codex CLI
-- [ ] Gemini CLI
+- [x] Antigravity CLI
 - [ ] OpenCode
 - [ ] Aider
 - [ ] Goose
@@ -40,7 +40,7 @@
 
 - [ ] Cursor
 - [ ] Windsurf
-- [ ] Google Antigravity
+- [x] Google Antigravity
 - [ ] Codex App
 - [ ] Zed AI
 - [ ] Trae
