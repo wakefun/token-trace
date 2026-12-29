@@ -3,6 +3,7 @@ use cpui::{FileDialog, IconName, Key, Rect, Shortcut, Sizing, Tone, Ui};
 use token_trace_core::{ScopeFilter, TimeRangePreset, UnitMode};
 use token_trace_engine::ThemeMode;
 
+use crate::icon::brand_icon_bitmap;
 use crate::state::{ActiveTab, TokenTraceApp};
 use crate::theme::TokenPalette;
 
@@ -38,7 +39,7 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
     let mut do_refresh = false;
     let mut do_export_csv = false;
     let mut do_export_json = false;
-    let mut do_toggle_theme = false;
+    let mut do_cycle_theme = false;
     let mut do_open_settings = false;
 
     let is_refreshing = app.is_refreshing();
@@ -64,7 +65,7 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
         app.snapshot.scan_stats.cached_sources,
         app.snapshot.scan_stats.parsed_sources
     );
-    let is_dark = app.settings.theme == ThemeMode::Dark;
+    let theme_mode = app.settings.theme;
     let has_rows = !app.view.filtered_indices.is_empty();
 
     ui.row()
@@ -81,23 +82,15 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
         .children(|ui| {
             // Brand Identity
             ui.row().gap(8).items_center().children(|ui| {
-                let accent = palette.accent;
-                let accent_fg = palette.cache_read;
-                ui.canvas(24, 24).pointer_events_none().paint(|p| {
-                    let (w, h) = p.size();
-                    if w <= 1.0 || h <= 1.0 {
-                        return;
-                    }
-                    p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, accent.alpha(0.18));
-                    p.rounded(Rect::new(4.0, 13.0, 4.0, 7.0), 1.5, accent);
-                    p.rounded(Rect::new(10.0, 8.0, 4.0, 12.0), 1.5, accent_fg);
-                    p.rounded(Rect::new(16.0, 5.0, 4.0, 15.0), 1.5, accent);
-                });
+                ui.image(brand_icon_bitmap())
+                    .size(24, 24)
+                    .alt("Token Trace");
                 ui.text("Token Trace")
                     .text_size(14.5)
                     .font_bold()
                     .text_color(palette.text_primary);
-                ui.badge("v0.1").tone(Tone::Accent);
+                ui.badge(concat!("v", env!("CARGO_PKG_VERSION")))
+                    .tone(Tone::Accent);
             });
 
             // Primary Tabs: 数据概览 | 请求追踪
@@ -188,21 +181,31 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
                     g.item(UnitMode::WanYi, "万/亿");
                 });
 
-            // Dark / Light Theme toggle
-            let (theme_icon, theme_lbl) = if is_dark {
-                (IconName::Sun, "浅色")
-            } else {
-                (IconName::Moon, "深色")
+            // 3-way Theme Mode cycle: 跟随系统 -> 浅色 -> 深色 -> 跟随系统
+            let (theme_icon, theme_lbl) = match theme_mode {
+                ThemeMode::System => (IconName::Monitor, theme_mode.label_zh()),
+                ThemeMode::Light => (IconName::Sun, theme_mode.label_zh()),
+                ThemeMode::Dark => (IconName::Moon, theme_mode.label_zh()),
+            };
+            let next_theme_lbl = theme_mode.cycled().label_zh();
+            let active_resolved_lbl = if palette.is_dark { "深色" } else { "浅色" };
+            let theme_tooltip = match theme_mode {
+                ThemeMode::System => format!(
+                    "当前外观：跟随系统（生效：{active_resolved_lbl}），点击切换至{next_theme_lbl}"
+                ),
+                ThemeMode::Light | ThemeMode::Dark => {
+                    format!("当前外观：{theme_lbl}，点击切换至{next_theme_lbl}")
+                }
             };
             if ui
                 .button(theme_lbl)
                 .outline()
                 .small()
                 .icon(theme_icon)
-                .tooltip("切换深色 / 浅色外观主题")
+                .tooltip(theme_tooltip)
                 .clicked()
             {
-                do_toggle_theme = true;
+                do_cycle_theme = true;
             }
 
             // Settings sheet trigger
@@ -247,8 +250,8 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
                 .filter("JSON 文件", &["json"]),
         );
     }
-    if do_toggle_theme {
-        app.toggle_theme();
+    if do_cycle_theme {
+        app.cycle_theme();
     }
     if do_open_settings {
         ui.open_dialog("settings");

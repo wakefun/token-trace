@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{Duration, Local, TimeZone};
-use cpui::{FontSet, Snapshot};
+use cpui::{Appearance, FontSet, Snapshot};
 use cpui_test::{Harness, Role, Setup};
 use token_trace::{
-    ActiveTab, TokenTraceApp, build_app_fonts, build_cpui_theme, snapshot_cold_sidecars,
-    verify_zero_sidecars_created,
+    ActiveTab, TokenPalette, TokenTraceApp, appearance_for_mode, build_app_fonts, build_cpui_theme,
+    snapshot_cold_sidecars, verify_zero_sidecars_created,
 };
 use token_trace_core::{
     AnalyticsSnapshot, ContextCategoryUsage, ContextWindowUsage, HarnessId, NormalizedTokenUsage,
@@ -16,7 +16,7 @@ use token_trace_core::{
     build_snapshot_with_tz,
 };
 use token_trace_engine::{
-    AppSettings, EngineProgress, IndexPhase, ScanConfig, ScanCoordinator, ThemeMode,
+    AppSettings, EngineProgress, IndexPhase, ResolvedTheme, ScanConfig, ScanCoordinator, ThemeMode,
     load_settings_from,
 };
 use token_trace_providers::{GoogleAntigravityProvider, HarnessProvider};
@@ -30,16 +30,28 @@ fn test_fonts_with_cjk() -> FontSet {
     fonts
 }
 
-fn make_harness(app: TokenTraceApp, theme_mode: ThemeMode) -> Harness<TokenTraceApp> {
+fn make_harness_with_size(app: TokenTraceApp, width: u32, height: u32) -> Harness<TokenTraceApp> {
     let setup = Setup::new()
-        .size(1360, 860)
+        .size(width, height)
         .scale(1.0)
-        .theme(build_cpui_theme(theme_mode))
+        .theme(build_cpui_theme(ResolvedTheme::Light))
         .fonts(test_fonts_with_cjk());
     let mut h = Harness::with(setup, app);
+    // Explicitly configure dual light/dark theme slots (preserving motion=0) and matching Appearance
+    let mut light = build_cpui_theme(ResolvedTheme::Light);
+    let mut dark = build_cpui_theme(ResolvedTheme::Dark);
+    light.motion = 0.0;
+    dark.motion = 0.0;
+    h.ctx.set_themes(light, dark);
+    h.ctx
+        .set_appearance(appearance_for_mode(h.app.settings.theme));
     // Run a second frame so canvas sizes (frame-0 -> frame-1) settle completely
     h.frame();
     h
+}
+
+fn make_harness(app: TokenTraceApp) -> Harness<TokenTraceApp> {
+    make_harness_with_size(app, 1360, 860)
 }
 
 /// Pure-Rust RFC 2083 PNG encoder using uncompressed zlib stored blocks so snapshots require
@@ -590,7 +602,8 @@ fn overview_dark_light_units_variants_cross_filters_and_settings() {
         settings_path.clone(),
         Some(fixed_now().timestamp_millis()),
     );
-    let mut h = make_harness(app, ThemeMode::Dark);
+    let mut h = make_harness(app);
+    assert!(h.ctx.theme().is_dark());
 
     // Verify Dark Overview rendered cleanly & capture snapshot for visual inspection
     assert_frame_non_blank(h.snapshot());
@@ -625,12 +638,19 @@ fn overview_dark_light_units_variants_cross_filters_and_settings() {
     h.scroll_at((760.0, 500.0), 0.0, -760.0);
     h.frame();
 
-    // Switch compact unit K/M -> 万/亿 & Dark -> Light theme live!
+    // Switch compact unit K/M -> 万/亿 & cycle Dark -> System -> Light theme live!
     h.click(Role::RadioButton, "万/亿");
     assert_eq!(h.app.settings.unit_mode, UnitMode::WanYi);
-    h.click(Role::Button, "浅色");
+    h.click(Role::Button, "深色");
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::System);
+    assert_eq!(h.ctx.appearance(), Appearance::System);
+    assert!(!h.ctx.theme().is_dark());
+
+    h.click(Role::Button, "跟随系统");
     h.frame();
     assert_eq!(h.app.settings.theme, ThemeMode::Light);
+    assert_eq!(h.ctx.appearance(), Appearance::Light);
     assert!(!h.ctx.theme().is_dark());
 
     // Confirm settings.json persisted live changes
@@ -692,7 +712,7 @@ fn sidebar_and_25_harness_catalog_sheet() {
         settings_path,
         Some(fixed_now().timestamp_millis()),
     );
-    let mut h = make_harness(app, ThemeMode::Dark);
+    let mut h = make_harness(app);
 
     // Sidebar displays All Harnesses + Google Antigravity + Desktop/CLI sub-sources, NOT 24 planned items
     assert!(h.find(Role::Link, "全部 Harness").is_some());
@@ -732,7 +752,7 @@ fn all_four_contextual_empty_and_loading_states() {
             },
             settings_path.clone(),
         );
-        let h = make_harness(app, ThemeMode::Dark);
+        let h = make_harness(app);
         assert!(h.find(Role::Label, "正在索引本地遥测数据").is_some());
         assert_frame_non_blank(h.snapshot());
     }
@@ -746,7 +766,7 @@ fn all_four_contextual_empty_and_loading_states() {
             settings_path.clone(),
             Some(fixed_now().timestamp_millis()),
         );
-        let h = make_harness(app, ThemeMode::Dark);
+        let h = make_harness(app);
         assert!(
             h.find(Role::Label, "未检测到 Google Antigravity 本地数据")
                 .is_some()
@@ -769,7 +789,7 @@ fn all_four_contextual_empty_and_loading_states() {
             settings_path.clone(),
             Some(future_ms),
         );
-        let mut h = make_harness(app, ThemeMode::Dark);
+        let mut h = make_harness(app);
         assert!(h.app.view.filtered_indices.is_empty());
         assert!(h.app.view.has_records_outside_time_range);
         assert!(h.find(Role::Button, "切换至近 30 天").is_some());
@@ -795,7 +815,7 @@ fn all_four_contextual_empty_and_loading_states() {
         );
         app.filter.search_query = "nonexistent-keyword-xyz-999".to_string();
         app.rebuild_view_slice();
-        let mut h = make_harness(app, ThemeMode::Dark);
+        let mut h = make_harness(app);
         assert!(h.find(Role::Label, "当前筛选条件无匹配请求").is_some());
         assert!(h.find(Role::Button, "重置全部筛选").is_some());
 
@@ -823,7 +843,7 @@ fn requests_table_50k_virtualization_detail_sheet_live_selection_and_export() {
         Some(fixed_now().timestamp_millis()),
     );
     app.active_tab = ActiveTab::Requests;
-    let mut h = make_harness(app, ThemeMode::Dark);
+    let mut h = make_harness(app);
     assert_frame_non_blank(h.snapshot());
     save_snapshot_png(dir.path(), h.snapshot(), "requests_table.png");
 
@@ -1049,7 +1069,7 @@ fn requests_table_50k_virtualization_detail_sheet_live_selection_and_export() {
     assert_eq!(bulk_app.view.filtered_indices.len(), 50_000);
 
     let t0 = std::time::Instant::now();
-    let bulk_h = make_harness(bulk_app, ThemeMode::Dark);
+    let bulk_h = make_harness(bulk_app);
     let render_elapsed = t0.elapsed();
     assert_frame_non_blank(bulk_h.snapshot());
     assert!(
@@ -1131,7 +1151,7 @@ fn real_local_antigravity_end_to_end_zero_sidecars_warm_cache_and_ui_snapshot() 
         settings_path,
         None,
     );
-    let mut h = make_harness(app, ThemeMode::Dark);
+    let mut h = make_harness(app);
     assert_frame_non_blank(h.snapshot());
     save_snapshot_png(cache_dir.path(), h.snapshot(), "real_local_overview.png");
 
@@ -1140,4 +1160,199 @@ fn real_local_antigravity_end_to_end_zero_sidecars_warm_cache_and_ui_snapshot() 
     h.frame();
     assert_frame_non_blank(h.snapshot());
     save_snapshot_png(cache_dir.path(), h.snapshot(), "real_local_requests.png");
+}
+
+#[test]
+fn default_system_theme_falls_back_to_light_and_tracks_live_os_appearance() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+    let app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings::default(),
+        settings_path,
+        Some(fixed_now().timestamp_millis()),
+    );
+    assert_eq!(app.settings.theme, ThemeMode::System);
+
+    // Start without manually calling ctx.set_themes/set_appearance so frame 0 proves
+    // App::ui()'s pending_theme_sync installs both slots + Appearance::System cleanly.
+    let setup = Setup::new()
+        .size(1360, 860)
+        .scale(1.0)
+        .fonts(test_fonts_with_cjk());
+    let mut h = Harness::with(setup, app);
+    h.frame();
+
+    // Undetected / default OS appearance deterministically resolves to Light
+    assert_eq!(h.app.settings.theme, ThemeMode::System);
+    assert_eq!(h.ctx.appearance(), Appearance::System);
+    assert!(!h.ctx.theme().is_dark());
+    assert_eq!(h.ctx.theme().background, TokenPalette::light().window_bg);
+    assert!(h.find(Role::Button, "跟随系统").is_some());
+    let light_pixels = h.snapshot().pixels.clone();
+
+    // Live OS switch to Dark updates both cpui theme and rendered TokenPalette while keeping System
+    h.ctx.set_system_dark(true);
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::System);
+    assert_eq!(h.ctx.appearance(), Appearance::System);
+    assert!(h.ctx.theme().is_dark());
+    assert_eq!(h.ctx.theme().background, TokenPalette::dark().window_bg);
+    assert!(h.find(Role::Button, "跟随系统").is_some());
+    let dark_pixels = h.snapshot().pixels.clone();
+    assert_ne!(
+        light_pixels, dark_pixels,
+        "live OS dark transition must re-render frame with dark palette"
+    );
+
+    // Live OS switch back to Light restores Light palette while keeping System preference
+    h.ctx.set_system_dark(false);
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::System);
+    assert_eq!(h.ctx.appearance(), Appearance::System);
+    assert!(!h.ctx.theme().is_dark());
+    assert_eq!(h.ctx.theme().background, TokenPalette::light().window_bg);
+
+    // Explicit Dark mode ignores subsequent OS Light updates
+    h.app.set_theme_mode(ThemeMode::Dark);
+    h.frame();
+    h.ctx.set_system_dark(false);
+    h.frame();
+    assert!(h.ctx.theme().is_dark());
+
+    // Explicit Light mode ignores subsequent OS Dark updates
+    h.app.set_theme_mode(ThemeMode::Light);
+    h.frame();
+    h.ctx.set_system_dark(true);
+    h.frame();
+    assert!(!h.ctx.theme().is_dark());
+}
+
+#[test]
+fn three_way_topbar_and_settings_theme_switching_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+    let app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings::default(),
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness(app);
+    // Simulate OS in Dark mode so System -> Light -> Dark -> System shows clear palette changes
+    h.ctx.set_system_dark(true);
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::System);
+    assert!(h.ctx.theme().is_dark());
+
+    // Topbar 3-way cycle: 跟随系统 -> 浅色 -> 深色 -> 跟随系统
+    h.click(Role::Button, "跟随系统");
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::Light);
+    assert_eq!(h.ctx.appearance(), Appearance::Light);
+    assert!(!h.ctx.theme().is_dark());
+    assert_eq!(load_settings_from(&settings_path).theme, ThemeMode::Light);
+
+    h.click(Role::Button, "浅色");
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::Dark);
+    assert_eq!(h.ctx.appearance(), Appearance::Dark);
+    assert!(h.ctx.theme().is_dark());
+    assert_eq!(load_settings_from(&settings_path).theme, ThemeMode::Dark);
+
+    h.click(Role::Button, "深色");
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::System);
+    assert_eq!(h.ctx.appearance(), Appearance::System);
+    assert!(h.ctx.theme().is_dark());
+    assert_eq!(load_settings_from(&settings_path).theme, ThemeMode::System);
+
+    // Settings sheet 3-way segmented control: 跟随系统 / 浅色 / 深色
+    h.click(Role::Button, "设置");
+    h.frame();
+    assert!(
+        h.find(
+            Role::Label,
+            "默认跟随系统深浅色；无法识别系统主题时自动使用浅色"
+        )
+        .is_some()
+    );
+    assert_frame_non_blank(h.snapshot());
+    save_snapshot_png(dir.path(), h.snapshot(), "settings_sheet_theme.png");
+
+    h.click(Role::RadioButton, "浅色");
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::Light);
+    assert!(!h.ctx.theme().is_dark());
+    assert_eq!(load_settings_from(&settings_path).theme, ThemeMode::Light);
+
+    h.click(Role::RadioButton, "深色");
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::Dark);
+    assert!(h.ctx.theme().is_dark());
+    assert_eq!(load_settings_from(&settings_path).theme, ThemeMode::Dark);
+
+    h.click(Role::RadioButton, "跟随系统");
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::System);
+    assert_eq!(h.ctx.appearance(), Appearance::System);
+    assert!(h.ctx.theme().is_dark());
+    assert_eq!(load_settings_from(&settings_path).theme, ThemeMode::System);
+}
+
+#[test]
+fn topbar_renders_brand_logo_image_and_fits_minimum_window_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    for (width, height) in [(1360u32, 860u32), (1024u32, 680u32)] {
+        let app = TokenTraceApp::with_snapshot(
+            Arc::clone(&snap),
+            AppSettings::default(),
+            settings_path.clone(),
+            Some(fixed_now().timestamp_millis()),
+        );
+        let mut h = make_harness_with_size(app, width, height);
+        assert_frame_non_blank(h.snapshot());
+
+        let logo = h
+            .find(Role::Image, "Token Trace")
+            .expect("topbar must render Role::Image with alt 'Token Trace'");
+        let logo_rect = logo.rect();
+        assert!(
+            (logo_rect.w - 24.0).abs() < 1.0 && (logo_rect.h - 24.0).abs() < 1.0,
+            "brand logo image should render at 24x24, got {}x{}",
+            logo_rect.w,
+            logo_rect.h
+        );
+        assert!(
+            h.find(Role::Label, "v0.1.0").is_some(),
+            "topbar version badge must display v0.1.0"
+        );
+
+        let theme_btn = h
+            .find(Role::Button, "跟随系统")
+            .expect("topbar 跟随系统 button must be present");
+        let settings_btn = h
+            .find(Role::Button, "设置")
+            .expect("topbar 设置 button must be present");
+        assert!(
+            theme_btn.rect().x + theme_btn.rect().w <= width as f32,
+            "跟随系统 button overflowed {width}px window width: {:?}",
+            theme_btn.rect()
+        );
+        assert!(
+            settings_btn.rect().x + settings_btn.rect().w <= width as f32,
+            "设置 button overflowed {width}px window width: {:?}",
+            settings_btn.rect()
+        );
+
+        // Verify the button is genuinely clickable at this viewport width
+        h.click(Role::Button, "跟随系统");
+        h.frame();
+        assert_eq!(h.app.settings.theme, ThemeMode::Light);
+    }
 }

@@ -1,3 +1,7 @@
+<p>
+  <img src="assets/icon.svg" alt="Token Trace" width="64" height="64" />
+</p>
+
 # Token Trace
 
 > 轻量、极速、零侵入的本地 AI Harness 请求追踪与 Token 统计桌面工具。

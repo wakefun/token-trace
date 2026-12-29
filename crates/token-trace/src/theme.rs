@@ -1,6 +1,6 @@
-use cpui::{Color, FontFeature, FontSet, FontSpec, Theme, Tone};
+use cpui::{Appearance, Color, FontFeature, FontSet, FontSpec, Theme, Tone};
 use token_trace_core::{CacheAnomalyKind, RoutingStatus};
-use token_trace_engine::ThemeMode;
+use token_trace_engine::{ResolvedTheme, ThemeMode};
 
 /// Cohesive, high-contrast color tokens for Token Trace across Dark and Light palettes.
 #[derive(Debug, Clone, Copy)]
@@ -44,10 +44,10 @@ pub struct TokenPalette {
 }
 
 impl TokenPalette {
-    pub fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::Dark => Self::dark(),
-            ThemeMode::Light => Self::light(),
+    pub fn for_resolved(resolved: ResolvedTheme) -> Self {
+        match resolved {
+            ResolvedTheme::Dark => Self::dark(),
+            ResolvedTheme::Light => Self::light(),
         }
     }
 
@@ -179,11 +179,20 @@ pub fn routing_tone(status: RoutingStatus) -> Tone {
     }
 }
 
-/// Constructs the customized `cpui::Theme` matching Token Trace's developer product design.
-pub fn build_cpui_theme(mode: ThemeMode) -> Theme {
-    let p = TokenPalette::for_mode(mode);
+/// Maps persisted [`ThemeMode`] user preference to `cpui`'s [`Appearance`] mode.
+pub fn appearance_for_mode(mode: ThemeMode) -> Appearance {
     match mode {
-        ThemeMode::Dark => Theme {
+        ThemeMode::System => Appearance::System,
+        ThemeMode::Light => Appearance::Light,
+        ThemeMode::Dark => Appearance::Dark,
+    }
+}
+
+/// Constructs the customized `cpui::Theme` matching Token Trace's developer product design.
+pub fn build_cpui_theme(resolved: ResolvedTheme) -> Theme {
+    let p = TokenPalette::for_resolved(resolved);
+    match resolved {
+        ResolvedTheme::Dark => Theme {
             background: p.window_bg,
             foreground: p.text_primary,
             surface: p.surface,
@@ -225,7 +234,7 @@ pub fn build_cpui_theme(mode: ThemeMode) -> Theme {
             spacing: 8.0,
             ..Theme::dark()
         },
-        ThemeMode::Light => Theme {
+        ResolvedTheme::Light => Theme {
             background: p.window_bg,
             foreground: p.text_primary,
             surface: p.surface,

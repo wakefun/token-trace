@@ -1,5 +1,5 @@
 use cpui::{App, AppControl, Key, Shortcut, Ui};
-use token_trace_engine::{EngineEvent, EngineHandle};
+use token_trace_engine::{EngineEvent, EngineHandle, ResolvedTheme};
 
 use crate::detail_sheet::render_request_detail_sheet;
 use crate::empty_states::render_empty_or_loading_if_needed;
@@ -8,7 +8,7 @@ use crate::requests::render_requests_table;
 use crate::settings_sheet::render_settings_sheet;
 use crate::sidebar::{render_harness_catalog_sheet, render_sidebar};
 use crate::state::{ActiveTab, TokenTraceApp, WatchStatus};
-use crate::theme::{TokenPalette, build_cpui_theme};
+use crate::theme::{TokenPalette, appearance_for_mode, build_cpui_theme};
 use crate::topbar::{render_filter_bar, render_title_bar};
 
 impl App for TokenTraceApp {
@@ -65,12 +65,17 @@ impl App for TokenTraceApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        // Apply theme updates cleanly when toggled or initialized (preserving motion setting for cpui-test)
+        // Keep both light/dark theme slots populated and sync Appearance without clobbering
+        // cpui's dual-slot system tracking (preserving `motion` for cpui-test).
         if self.pending_theme_sync {
             self.pending_theme_sync = false;
-            let mut next_theme = build_cpui_theme(self.settings.theme);
-            next_theme.motion = ui.theme().motion;
-            ui.set_theme(next_theme);
+            let motion = ui.theme().motion;
+            let mut light = build_cpui_theme(ResolvedTheme::Light);
+            let mut dark = build_cpui_theme(ResolvedTheme::Dark);
+            light.motion = motion;
+            dark.motion = motion;
+            ui.set_themes(light, dark);
+            ui.set_appearance(appearance_for_mode(self.settings.theme));
         }
 
         // Emit one-shot queued toast notifications from exports/settings actions
@@ -95,7 +100,12 @@ impl App for TokenTraceApp {
             self.trigger_refresh();
         }
 
-        let palette = TokenPalette::for_mode(self.settings.theme);
+        let resolved = if ui.theme().is_dark() {
+            ResolvedTheme::Dark
+        } else {
+            ResolvedTheme::Light
+        };
+        let palette = TokenPalette::for_resolved(resolved);
 
         // Full-window root container (`.fill()` propagated down to scroll & virtual table)
         ui.column()

@@ -6,19 +6,66 @@ use token_trace_core::{TimeRangePreset, UnitMode};
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
 
+/// Concrete light or dark UI palette resolved from [`ThemeMode`] and host OS appearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResolvedTheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ResolvedTheme {
+    pub fn is_dark(self) -> bool {
+        matches!(self, ResolvedTheme::Dark)
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            ResolvedTheme::Light => "浅色",
+            ResolvedTheme::Dark => "深色",
+        }
+    }
+}
+
 /// Desktop UI color palette preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
-    Dark,
+    System,
     Light,
+    Dark,
 }
 
 impl ThemeMode {
-    pub fn toggled(self) -> Self {
+    /// Resolves this theme preference into a concrete [`ResolvedTheme`].
+    ///
+    /// When set to [`ThemeMode::System`] and host OS appearance is unavailable (`None`),
+    /// deterministically falls back to [`ResolvedTheme::Light`].
+    pub fn resolve(self, system_dark: Option<bool>) -> ResolvedTheme {
         match self {
-            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ResolvedTheme::Light,
+            ThemeMode::Dark => ResolvedTheme::Dark,
+            ThemeMode::System => match system_dark {
+                Some(true) => ResolvedTheme::Dark,
+                Some(false) | None => ResolvedTheme::Light,
+            },
+        }
+    }
+
+    /// Advances through the 3-mode cycle: `System -> Light -> Dark -> System`.
+    pub fn cycled(self) -> Self {
+        match self {
+            ThemeMode::System => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            ThemeMode::System => "跟随系统",
+            ThemeMode::Light => "浅色",
+            ThemeMode::Dark => "深色",
         }
     }
 }
@@ -36,7 +83,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::System,
             unit_mode: UnitMode::Km,
             custom_scan_paths: Vec::new(),
             default_time_range: TimeRangePreset::Last7d,
@@ -127,17 +174,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_settings_follow_system_theme() {
+        assert_eq!(ThemeMode::default(), ThemeMode::System);
+        assert_eq!(AppSettings::default().theme, ThemeMode::System);
+        assert_eq!(ResolvedTheme::default(), ResolvedTheme::Light);
+        assert!(!ResolvedTheme::Light.is_dark());
+        assert!(ResolvedTheme::Dark.is_dark());
+    }
+
+    #[test]
+    fn theme_mode_resolve_handles_known_and_unknown_os_appearance() {
+        // System mode deterministically falls back to Light when OS appearance is undetectable
+        assert_eq!(ThemeMode::System.resolve(None), ResolvedTheme::Light);
+        assert_eq!(ThemeMode::System.resolve(Some(false)), ResolvedTheme::Light);
+        assert_eq!(ThemeMode::System.resolve(Some(true)), ResolvedTheme::Dark);
+
+        // Explicit Light and Dark ignore OS appearance
+        assert_eq!(ThemeMode::Light.resolve(None), ResolvedTheme::Light);
+        assert_eq!(ThemeMode::Light.resolve(Some(false)), ResolvedTheme::Light);
+        assert_eq!(ThemeMode::Light.resolve(Some(true)), ResolvedTheme::Light);
+
+        assert_eq!(ThemeMode::Dark.resolve(None), ResolvedTheme::Dark);
+        assert_eq!(ThemeMode::Dark.resolve(Some(false)), ResolvedTheme::Dark);
+        assert_eq!(ThemeMode::Dark.resolve(Some(true)), ResolvedTheme::Dark);
+    }
+
+    #[test]
+    fn theme_mode_cycles_across_all_three_modes_with_zh_labels() {
+        assert_eq!(ThemeMode::System.cycled(), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.cycled(), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.cycled(), ThemeMode::System);
+
+        assert_eq!(ThemeMode::System.label_zh(), "跟随系统");
+        assert_eq!(ThemeMode::Light.label_zh(), "浅色");
+        assert_eq!(ThemeMode::Dark.label_zh(), "深色");
+        assert_eq!(ResolvedTheme::Light.label_zh(), "浅色");
+        assert_eq!(ResolvedTheme::Dark.label_zh(), "深色");
+    }
+
+    #[test]
     fn settings_round_trip_persists_theme_units_and_custom_paths() {
         let dir = tempfile::tempdir().unwrap();
         let path = settings_file_path(dir.path());
-        let s = AppSettings {
-            theme: ThemeMode::Light,
-            unit_mode: UnitMode::WanYi,
-            custom_scan_paths: vec![PathBuf::from(r"D:\custom\antigravity")],
-            default_time_range: TimeRangePreset::Last30d,
-        };
-        save_settings_to(&path, &s).unwrap();
-        let loaded = load_settings_from(&path);
-        assert_eq!(loaded, s);
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            let s = AppSettings {
+                theme: mode,
+                unit_mode: UnitMode::WanYi,
+                custom_scan_paths: vec![PathBuf::from(r"D:\custom\antigravity")],
+                default_time_range: TimeRangePreset::Last30d,
+            };
+            save_settings_to(&path, &s).unwrap();
+            let loaded = load_settings_from(&path);
+            assert_eq!(loaded, s);
+        }
+    }
+
+    #[test]
+    fn settings_json_backward_compatible_deserialization_and_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing file defaults to System
+        let missing = dir.path().join("missing.json");
+        assert_eq!(load_settings_from(&missing).theme, ThemeMode::System);
+
+        // Invalid JSON defaults to System
+        let invalid = dir.path().join("invalid.json");
+        std::fs::write(&invalid, "{not valid json").unwrap();
+        assert_eq!(load_settings_from(&invalid).theme, ThemeMode::System);
+
+        // JSON omitting `theme` defaults to System via `#[serde(default)]`
+        let omitted = dir.path().join("omitted.json");
+        std::fs::write(&omitted, r#"{"unit_mode":"WanYi"}"#).unwrap();
+        let loaded_omitted = load_settings_from(&omitted);
+        assert_eq!(loaded_omitted.theme, ThemeMode::System);
+        assert_eq!(loaded_omitted.unit_mode, UnitMode::WanYi);
+
+        // Existing persisted values `"System"`, `"Light"`, and `"Dark"` deserialize cleanly
+        for (raw, expected) in [
+            ("System", ThemeMode::System),
+            ("Light", ThemeMode::Light),
+            ("Dark", ThemeMode::Dark),
+        ] {
+            let p = dir.path().join(format!("{raw}.json"));
+            std::fs::write(&p, format!(r#"{{"theme":"{raw}"}}"#)).unwrap();
+            assert_eq!(load_settings_from(&p).theme, expected);
+        }
     }
 }

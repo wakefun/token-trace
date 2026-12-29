@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="1024" height="1024" role="img" aria-label="Token Trace">
+  <defs>
+    <linearGradient id="horizon" x1=".07" y1=".82" x2=".93" y2=".18">
+      <stop stop-color="#009ffa"/>
+      <stop offset=".35" stop-color="#3e60f8"/>
+      <stop offset=".67" stop-color="#8963ef"/>
+      <stop offset="1" stop-color="#f58dca"/>
+    </linearGradient>
+  </defs>
+  <path transform="translate(6 6) scale(.90625)" fill="url(#horizon)" fill-rule="evenodd" d="
+    M59 9.23Q62 9 64 2Q66 9 69 9.23A55 55 0 0 1 118.77 59Q119 62 126 64Q119 66 118.77 69A55 55 0 0 1 69 118.77Q66 119 64 126Q62 119 59 118.77A55 55 0 0 1 9.23 69Q9 66 2 64Q9 62 9.23 59A55 55 0 0 1 59 9.23Z
+    M60 16A48.17 48.17 0 0 0 24 37Q22 40 26 41C44 46 84 46 102 41Q106 40 104 37A48.17 48.17 0 0 0 68 16Q65 19 64 33Q63 19 60 16Z
+    M17.7 51C19 47 22 47 28 48.4C54 54 59 51 59 68C59 88 57 109 46 108.5A48 48 0 0 1 17.7 51Z
+    M110.3 51C109 47 106 47 100 48.4C74 54 69 51 69 68C69 88 71 109 82 108.5A48 48 0 0 0 110.3 51Z"/>
+</svg>

@@ -48,25 +48,27 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                             .font_semibold()
                             .text_color(palette.text_primary);
 
-                        ui.row()
-                            .w_fill()
-                            .justify_between()
-                            .items_center()
-                            .children(|ui| {
-                                ui.column().gap(2).children(|ui| {
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .justify_between()
+                                .items_center()
+                                .gap(12)
+                                .children(|ui| {
                                     ui.text("外观主题").font_medium();
-                                    ui.text("立即切换深色或浅色高对比度界面")
-                                        .text_size(11.5)
-                                        .muted();
+                                    ui.segmented(&mut next_theme)
+                                        .small()
+                                        .aria_label("主题模式")
+                                        .children(|g| {
+                                            g.item(ThemeMode::System, "跟随系统");
+                                            g.item(ThemeMode::Light, "浅色");
+                                            g.item(ThemeMode::Dark, "深色");
+                                        });
                                 });
-                                ui.segmented(&mut next_theme)
-                                    .small()
-                                    .aria_label("主题模式")
-                                    .children(|g| {
-                                        g.item(ThemeMode::Dark, "深色");
-                                        g.item(ThemeMode::Light, "浅色");
-                                    });
-                            });
+                            ui.text("默认跟随系统深浅色；无法识别系统主题时自动使用浅色")
+                                .text_size(11.5)
+                                .muted();
+                        });
 
                         ui.separator();
 

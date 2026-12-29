@@ -161,7 +161,6 @@ impl TokenTraceApp {
             include_default_roots: false,
         };
         let mut app = Self::base(settings, settings_path, scan_config, false);
-        app.pending_theme_sync = false;
         app.fixed_now_ms = fixed_now_ms;
         app.filter.time_range = initial_range;
         app.has_received_snapshot = true;
@@ -190,7 +189,6 @@ impl TokenTraceApp {
             include_default_roots: false,
         };
         let mut app = Self::base(settings, settings_path, scan_config, false);
-        app.pending_theme_sync = false;
         app.has_received_snapshot = false;
         app.indexing_progress = Some(progress);
         app
@@ -396,8 +394,8 @@ impl TokenTraceApp {
         self.rebuild_view_slice();
     }
 
-    pub fn toggle_theme(&mut self) {
-        self.settings.theme = self.settings.theme.toggled();
+    pub fn cycle_theme(&mut self) {
+        self.settings.theme = self.settings.theme.cycled();
         self.pending_theme_sync = true;
         self.persist_settings();
     }
