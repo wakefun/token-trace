@@ -14,4 +14,7 @@ pub use settings::{
     load_default_settings, load_settings_from, save_default_settings, save_settings_to,
     settings_file_path,
 };
-pub use watcher::{EngineCommand, EngineEvent, EngineHandle, is_relevant_watch_path};
+pub use watcher::{
+    EngineCommand, EngineEvent, EngineHandle, is_mutating_watch_event_kind,
+    is_relevant_notify_event, is_relevant_watch_path,
+};

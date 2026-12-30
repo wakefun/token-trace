@@ -10,7 +10,7 @@ use token_trace_core::{
 };
 pub use token_trace_engine::ActiveTab;
 use token_trace_engine::{
-    AppSettings, EngineHandle, EngineProgress, IndexPhase, ScanConfig, ThemeMode,
+    AppSettings, EngineEvent, EngineHandle, EngineProgress, IndexPhase, ScanConfig, ThemeMode,
     default_app_data_dir, load_default_settings, save_settings_to, settings_file_path,
 };
 
@@ -109,6 +109,7 @@ pub struct TokenTraceApp {
     pub scan_config: ScanConfig,
     pub engine: Option<EngineHandle>,
     pub indexing_progress: Option<EngineProgress>,
+    pub foreground_rebuild_in_flight: bool,
     pub watch_status: WatchStatus,
     pub last_engine_error: Option<String>,
 
@@ -235,6 +236,7 @@ impl TokenTraceApp {
             scan_config,
             engine: None,
             indexing_progress: None,
+            foreground_rebuild_in_flight: false,
             watch_status: WatchStatus::default(),
             last_engine_error: None,
             fixed_now_ms: None,
@@ -256,10 +258,84 @@ impl TokenTraceApp {
                 .is_some_and(|p| p.phase != IndexPhase::Ready)
     }
 
-    /// Returns whether an incremental background refresh is currently running.
+    /// Returns whether a foreground indexing scan (initial startup or explicit cache rebuild)
+    /// is currently running and should be shown in the titlebar status pill.
     pub fn is_refreshing(&self) -> bool {
-        self.indexing_progress
-            .is_some_and(|p| p.phase != IndexPhase::Ready)
+        (!self.has_received_snapshot || self.foreground_rebuild_in_flight)
+            && self
+                .indexing_progress
+                .is_some_and(|p| p.phase != IndexPhase::Ready)
+    }
+
+    /// Enters foreground indexing progress state (used for explicit full cache rebuilds).
+    pub fn begin_foreground_rebuild(&mut self) {
+        self.foreground_rebuild_in_flight = true;
+        self.indexing_progress = Some(EngineProgress {
+            phase: IndexPhase::Discovering,
+            total_sources: 0,
+            processed_sources: 0,
+            cached_sources: 0,
+            parsed_sources: 0,
+        });
+    }
+
+    /// Processes a single `EngineEvent` while restricting foreground indexing progress strictly
+    /// to initial startup (`!has_received_snapshot`) or explicit cache rebuilds
+    /// (`foreground_rebuild_in_flight`).
+    pub fn handle_engine_event(&mut self, ev: EngineEvent) {
+        match ev {
+            EngineEvent::Progress(p) => {
+                if !self.has_received_snapshot || self.foreground_rebuild_in_flight {
+                    self.indexing_progress = Some(p);
+                    if p.phase == IndexPhase::Ready {
+                        self.foreground_rebuild_in_flight = false;
+                    }
+                }
+            }
+            EngineEvent::Snapshot(snap) => {
+                self.apply_snapshot(snap);
+            }
+            EngineEvent::WatchStatus {
+                watching,
+                root_count,
+                message,
+            } => {
+                self.watch_status = WatchStatus {
+                    watching,
+                    root_count,
+                    message,
+                };
+            }
+            EngineEvent::Error(err) => {
+                self.last_engine_error = Some(err);
+            }
+        }
+    }
+
+    /// Drains all queued background engine events, coalescing multiple queued snapshots in a
+    /// single frame to the latest snapshot. Returns `true` if at least one event was handled.
+    pub fn poll_engine_events(&mut self) -> bool {
+        let mut latest_snapshot = None;
+        let mut queued_events = Vec::new();
+        if let Some(engine) = &self.engine {
+            while let Ok(ev) = engine.try_recv() {
+                match ev {
+                    EngineEvent::Snapshot(snap) => {
+                        latest_snapshot = Some(snap);
+                    }
+                    other => queued_events.push(other),
+                }
+            }
+        }
+
+        let handled_any = !queued_events.is_empty() || latest_snapshot.is_some();
+        for ev in queued_events {
+            self.handle_engine_event(ev);
+        }
+        if let Some(snap) = latest_snapshot {
+            self.apply_snapshot(snap);
+        }
+        handled_any
     }
 
     /// Applies a new immutable `AnalyticsSnapshot` and rebuilds the cached `ViewSlice`,
@@ -268,6 +344,13 @@ impl TokenTraceApp {
         let was_first = !self.has_received_snapshot;
         self.snapshot = snapshot;
         self.has_received_snapshot = true;
+        self.foreground_rebuild_in_flight = false;
+        if self
+            .indexing_progress
+            .is_some_and(|p| p.phase != IndexPhase::Ready)
+        {
+            self.indexing_progress = None;
+        }
         self.slice_dirty = true;
 
         // Smart default: on first snapshot, if the default window has no records yet but
@@ -624,8 +707,11 @@ impl TokenTraceApp {
     }
 
     pub fn trigger_reset_cache(&mut self) {
-        if let Some(engine) = &self.engine {
-            engine.reset_cache_and_refresh();
+        if self.engine.is_some() {
+            self.begin_foreground_rebuild();
+            if let Some(engine) = &self.engine {
+                engine.reset_cache_and_refresh();
+            }
             self.pending_notice = Some(ActionNotice {
                 is_error: false,
                 message: "本地索引缓存已清空，正在重新全量构建...".to_string(),

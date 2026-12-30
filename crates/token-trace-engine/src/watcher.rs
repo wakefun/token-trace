@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use token_trace_core::AnalyticsSnapshot;
 use token_trace_providers::{
     DiscoveredSource, SourceKind, file_size_and_mtime_ns, sqlite_sidecar_paths,
@@ -12,7 +12,8 @@ use token_trace_providers::{
 
 use crate::coordinator::{EngineProgress, ScanConfig, ScanCoordinator};
 
-const DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
+const QUIET_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
+const MAX_DEBOUNCE_WAIT: Duration = Duration::from_millis(800);
 const ACTIVE_WAL_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const ACTIVE_WAL_RECENT_WINDOW_SECS: u64 = 30 * 60;
 const LOOP_TICK: Duration = Duration::from_millis(80);
@@ -105,7 +106,22 @@ impl Drop for EngineHandle {
     }
 }
 
-/// Filters noisy filesystem watcher events (`*-shm`, `*.tmp`, `transcript_full.jsonl`, `0`-byte `*-wal`).
+/// Returns `true` only for mutating OS filesystem notifications, ignoring non-mutating
+/// `Access(_)` (open/read/close) and `Other` events while preserving `Create(_)`, `Modify(_)`
+/// (including macOS FSEvents metadata notifications), `Remove(_)`, and `Any`.
+pub fn is_mutating_watch_event_kind(kind: &EventKind) -> bool {
+    !matches!(kind, EventKind::Access(_) | EventKind::Other)
+}
+
+/// Returns `true` when an OS `notify::Event` is both mutating and touches at least one watched
+/// telemetry artifact path.
+pub fn is_relevant_notify_event(event: &Event) -> bool {
+    is_mutating_watch_event_kind(&event.kind)
+        && event.paths.iter().any(|p| is_relevant_watch_path(p))
+}
+
+/// Filters noisy filesystem watcher events (`*-shm`, `*.tmp`, `transcript_full.jsonl`, `0`-byte
+/// `*-wal`, and arbitrary non-summary `*.pb` files).
 pub fn is_relevant_watch_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -132,9 +148,67 @@ pub fn is_relevant_watch_path(path: &Path) -> bool {
 
     lower.ends_with(".db")
         || lower.ends_with(".db-journal")
-        || lower.ends_with(".pb")
+        || lower == "agyhub_summaries_proto.pb"
+        || lower == "jetbox_summaries_proto.pb"
         || lower.ends_with(".pbtxt")
         || lower == "transcript.jsonl"
+}
+
+/// Trailing-edge burst-coalescing debouncer with a bounded maximum wait cap so rapid multi-file
+/// writes coalesce cleanly without starving live updates under continuous streaming.
+#[derive(Debug, Clone, Copy)]
+struct BurstDebouncer {
+    quiet_window: Duration,
+    max_wait: Duration,
+    first_dirty_at: Option<Instant>,
+    last_dirty_at: Option<Instant>,
+}
+
+impl BurstDebouncer {
+    const fn new(quiet_window: Duration, max_wait: Duration) -> Self {
+        Self {
+            quiet_window,
+            max_wait,
+            first_dirty_at: None,
+            last_dirty_at: None,
+        }
+    }
+
+    fn record_event(&mut self, now: Instant) {
+        self.first_dirty_at.get_or_insert(now);
+        self.last_dirty_at = Some(now);
+    }
+
+    fn is_pending(&self) -> bool {
+        self.first_dirty_at.is_some()
+    }
+
+    fn is_ready(&self, now: Instant) -> bool {
+        let (Some(first), Some(last)) = (self.first_dirty_at, self.last_dirty_at) else {
+            return false;
+        };
+        now.saturating_duration_since(last) >= self.quiet_window
+            || now.saturating_duration_since(first) >= self.max_wait
+    }
+
+    fn reset(&mut self) {
+        self.first_dirty_at = None;
+        self.last_dirty_at = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PendingScanMode {
+    BackgroundIfChanged,
+    QuietForced,
+    ForegroundRebuild,
+}
+
+fn elevate_scan_mode(slot: &mut Option<PendingScanMode>, candidate: PendingScanMode) {
+    *slot = Some(match *slot {
+        Some(existing) => existing.max(candidate),
+        None => candidate,
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,59 +335,74 @@ fn run_engine_loop<W>(
 
     let mut active_wal_map = build_active_wal_probe_map(coordinator.last_sources());
     let mut last_wal_poll = Instant::now();
-    let mut dirty_since: Option<Instant> = None;
+    let mut debouncer = BurstDebouncer::new(QUIET_DEBOUNCE_WINDOW, MAX_DEBOUNCE_WAIT);
 
     loop {
-        // 1. Process UI commands
-        let mut force_scan = false;
+        // 1. Process UI commands (higher-priority scan modes override lower ones within a tick)
+        let mut pending_mode: Option<PendingScanMode> = None;
         let mut roots_changed = false;
 
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCommand::Shutdown => return,
                 EngineCommand::RefreshNow => {
-                    force_scan = true;
+                    elevate_scan_mode(&mut pending_mode, PendingScanMode::QuietForced);
                 }
                 EngineCommand::ResetCacheAndRefresh => {
                     if let Err(err) = coordinator.reset_cache() {
                         send_event(EngineEvent::Error(format!("清理本地缓存失败: {err}")));
                     }
-                    force_scan = true;
+                    elevate_scan_mode(&mut pending_mode, PendingScanMode::ForegroundRebuild);
                 }
                 EngineCommand::UpdateCustomPaths(paths) => {
                     coordinator.update_custom_paths(paths);
-                    force_scan = true;
+                    elevate_scan_mode(&mut pending_mode, PendingScanMode::QuietForced);
                     roots_changed = true;
                 }
             }
         }
 
-        // 2. Drain OS `notify` events (filtering out `-shm`, `.tmp`, `transcript_full.jsonl`, `0`-byte `-wal`)
+        // 2. Drain OS `notify` events (ignoring non-mutating Access/Other events and noisy paths)
+        let now = Instant::now();
         while let Ok(ev_res) = notify_rx.try_recv() {
             if let Ok(event) = ev_res
-                && event.paths.iter().any(|p| is_relevant_watch_path(p))
+                && is_relevant_notify_event(&event)
             {
-                dirty_since.get_or_insert_with(Instant::now);
+                debouncer.record_event(now);
             }
         }
 
-        // 3. Periodic 1.5s metadata `stat()` probe on active `.db-wal` files (catches Windows open-handle WAL flushes)
+        // 3. Periodic 1.5s metadata `stat()` probe on active `.db-wal` files (catches Windows open-handle WAL flushes).
+        // When no OS `notify` burst is actively coalescing, fire immediately so worst-case latency stays < 2s.
         if last_wal_poll.elapsed() >= ACTIVE_WAL_POLL_INTERVAL {
             last_wal_poll = Instant::now();
-            if poll_active_wal_changes(&mut active_wal_map) {
-                dirty_since.get_or_insert_with(Instant::now);
+            if poll_active_wal_changes(&mut active_wal_map) && !debouncer.is_pending() {
+                elevate_scan_mode(&mut pending_mode, PendingScanMode::BackgroundIfChanged);
             }
         }
 
-        // 4. Execute debounced incremental refresh when dirty window elapses or forced
-        let debounce_ready = dirty_since.is_some_and(|t| t.elapsed() >= DEBOUNCE_WINDOW);
-        if force_scan || debounce_ready {
-            dirty_since = None;
-            let snap = coordinator.run_incremental_scan(|p| {
-                let _ = event_tx.send(EngineEvent::Progress(p));
-                waker();
-            });
-            send_event(EngineEvent::Snapshot(snap));
+        // 4. Promote ready trailing burst debounce to a quiet change-aware background scan
+        if debouncer.is_ready(Instant::now()) {
+            elevate_scan_mode(&mut pending_mode, PendingScanMode::BackgroundIfChanged);
+        }
+
+        // 5. Execute scheduled scan according to priority mode
+        if let Some(mode) = pending_mode {
+            debouncer.reset();
+            let maybe_snap = match mode {
+                PendingScanMode::BackgroundIfChanged => {
+                    coordinator.run_incremental_scan_if_changed(|_| {})
+                }
+                PendingScanMode::QuietForced => Some(coordinator.run_incremental_scan(|_| {})),
+                PendingScanMode::ForegroundRebuild => Some(coordinator.run_incremental_scan(|p| {
+                    let _ = event_tx.send(EngineEvent::Progress(p));
+                    waker();
+                })),
+            };
+
+            if let Some(snap) = maybe_snap {
+                send_event(EngineEvent::Snapshot(snap));
+            }
             active_wal_map = build_active_wal_probe_map(coordinator.last_sources());
 
             let new_roots: Vec<PathBuf> = coordinator
@@ -364,14 +453,316 @@ mod tests {
 
     #[test]
     fn filters_noisy_watch_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero_wal = dir.path().join("empty.db-wal");
+        let nonzero_wal = dir.path().join("active.db-wal");
+        std::fs::write(&zero_wal, []).unwrap();
+        std::fs::write(&nonzero_wal, b"wal-bytes").unwrap();
+
         assert!(!is_relevant_watch_path(Path::new("conv.db-shm")));
         assert!(!is_relevant_watch_path(Path::new("index.tmp")));
+        assert!(!is_relevant_watch_path(Path::new("index.tmp.123")));
         assert!(!is_relevant_watch_path(Path::new("transcript_full.jsonl")));
+        assert!(!is_relevant_watch_path(&zero_wal));
+        assert!(!is_relevant_watch_path(Path::new("random_cache.pb")));
+        assert!(!is_relevant_watch_path(Path::new("state_snapshot.pb")));
+
         assert!(is_relevant_watch_path(Path::new("conv.db")));
+        assert!(is_relevant_watch_path(Path::new("conv.db-journal")));
+        assert!(is_relevant_watch_path(&nonzero_wal));
         assert!(is_relevant_watch_path(Path::new("transcript.jsonl")));
+        assert!(is_relevant_watch_path(Path::new("annotation.pbtxt")));
         assert!(is_relevant_watch_path(Path::new(
             "agyhub_summaries_proto.pb"
         )));
+        assert!(is_relevant_watch_path(Path::new(
+            "jetbox_summaries_proto.pb"
+        )));
+        assert!(is_relevant_watch_path(Path::new(
+            "AGYHUB_SUMMARIES_PROTO.PB"
+        )));
+    }
+
+    #[test]
+    fn filters_non_mutating_notify_event_kinds() {
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
+            RenameMode,
+        };
+
+        assert!(!is_mutating_watch_event_kind(&EventKind::Access(
+            AccessKind::Any
+        )));
+        assert!(!is_mutating_watch_event_kind(&EventKind::Access(
+            AccessKind::Read
+        )));
+        assert!(!is_mutating_watch_event_kind(&EventKind::Access(
+            AccessKind::Open(AccessMode::Read)
+        )));
+        assert!(!is_mutating_watch_event_kind(&EventKind::Access(
+            AccessKind::Close(AccessMode::Read)
+        )));
+        assert!(!is_mutating_watch_event_kind(&EventKind::Other));
+
+        assert!(is_mutating_watch_event_kind(&EventKind::Create(
+            CreateKind::File
+        )));
+        assert!(is_mutating_watch_event_kind(&EventKind::Modify(
+            ModifyKind::Data(DataChange::Content)
+        )));
+        assert!(is_mutating_watch_event_kind(&EventKind::Modify(
+            ModifyKind::Metadata(MetadataKind::WriteTime)
+        )));
+        assert!(is_mutating_watch_event_kind(&EventKind::Modify(
+            ModifyKind::Name(RenameMode::Any)
+        )));
+        assert!(is_mutating_watch_event_kind(&EventKind::Remove(
+            RemoveKind::File
+        )));
+        assert!(is_mutating_watch_event_kind(&EventKind::Any));
+
+        let access_db =
+            Event::new(EventKind::Access(AccessKind::Read)).add_path(PathBuf::from("conv.db"));
+        assert!(!is_relevant_notify_event(&access_db));
+
+        let other_db = Event::new(EventKind::Other).add_path(PathBuf::from("conv.db"));
+        assert!(!is_relevant_notify_event(&other_db));
+
+        let modify_non_summary_pb =
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(PathBuf::from("unrelated.pb"));
+        assert!(!is_relevant_notify_event(&modify_non_summary_pb));
+
+        let modify_metadata_summary = Event::new(EventKind::Modify(ModifyKind::Metadata(
+            MetadataKind::WriteTime,
+        )))
+        .add_path(PathBuf::from("agyhub_summaries_proto.pb"));
+        assert!(is_relevant_notify_event(&modify_metadata_summary));
+    }
+
+    #[test]
+    fn burst_debouncer_coalesces_trailing_burst_and_enforces_max_wait_cap() {
+        let mut debouncer = BurstDebouncer::new(QUIET_DEBOUNCE_WINDOW, MAX_DEBOUNCE_WAIT);
+        let t0 = Instant::now();
+        assert!(!debouncer.is_pending());
+        assert!(!debouncer.is_ready(t0));
+
+        // 1. Multi-event burst coalesces until 250ms of quiet after the last event
+        debouncer.record_event(t0);
+        assert!(debouncer.is_pending());
+        assert!(!debouncer.is_ready(t0 + Duration::from_millis(249)));
+
+        debouncer.record_event(t0 + Duration::from_millis(150));
+        // Unlike leading-edge 250ms throttle, must NOT fire at t0 + 250ms!
+        assert!(!debouncer.is_ready(t0 + Duration::from_millis(250)));
+
+        debouncer.record_event(t0 + Duration::from_millis(300));
+        assert!(!debouncer.is_ready(t0 + Duration::from_millis(549)));
+        assert!(debouncer.is_ready(t0 + Duration::from_millis(550)));
+
+        debouncer.reset();
+        assert!(!debouncer.is_pending());
+        assert!(!debouncer.is_ready(t0 + Duration::from_millis(600)));
+
+        // 2. Continuous stream every 100ms is capped at MAX_DEBOUNCE_WAIT (800ms)
+        let stream_start = t0 + Duration::from_secs(2);
+        for step in 0..=7u64 {
+            let tick = stream_start + Duration::from_millis(step * 100);
+            debouncer.record_event(tick);
+            assert!(
+                !debouncer.is_ready(tick + Duration::from_millis(50)),
+                "must stay coalescing prior to 800ms max wait cap (step={step})"
+            );
+        }
+        assert!(
+            debouncer.is_ready(stream_start + MAX_DEBOUNCE_WAIT),
+            "continuous stream must trigger scan at 800ms max wait cap"
+        );
+    }
+
+    #[test]
+    fn engine_loop_suppresses_background_and_manual_progress_but_keeps_startup_and_reset_progress()
+    {
+        use crate::coordinator::IndexPhase;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("antigravity");
+        let extra_root = dir.path().join("antigravity_extra");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(data_root.join("conversations")).unwrap();
+        std::fs::create_dir_all(&extra_root).unwrap();
+
+        let db_path = data_root.join("conversations/live-quiet.db");
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO gen_metadata VALUES (0, ?1)",
+                [&make_gen_blob(1000, "req-1")],
+            )
+            .unwrap();
+
+        let cfg = ScanConfig {
+            cache_dir,
+            custom_paths: vec![data_root.clone()],
+            include_default_roots: false,
+        };
+        let mut handle = EngineHandle::spawn(cfg, || {});
+
+        // 1. Initial startup must emit foreground Progress phases AND initial Snapshot + WatchStatus
+        let mut startup_progress = Vec::new();
+        let mut got_initial_snap = false;
+        let mut got_watch_status = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(got_initial_snap && got_watch_status) {
+            if let Ok(ev) = handle.receiver().recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    EngineEvent::Progress(p) => startup_progress.push(p.phase),
+                    EngineEvent::Snapshot(snap) => {
+                        assert_eq!(snap.requests.len(), 1);
+                        got_initial_snap = true;
+                    }
+                    EngineEvent::WatchStatus { .. } => got_watch_status = true,
+                    EngineEvent::Error(e) => panic!("unexpected startup error: {e}"),
+                }
+            }
+        }
+        assert!(got_initial_snap, "missing initial snapshot");
+        assert!(got_watch_status, "missing initial watch status");
+        assert!(
+            startup_progress.contains(&IndexPhase::Discovering)
+                && startup_progress.contains(&IndexPhase::Ready),
+            "startup must emit full foreground progress phases, got {startup_progress:?}"
+        );
+
+        // 2. Writing an arbitrary non-summary `.pb` file must NOT trigger snapshots or progress wakes
+        std::fs::write(data_root.join("unrelated_state.pb"), b"noisy-pb-bytes").unwrap();
+        let quiet_until = Instant::now() + Duration::from_millis(550);
+        while Instant::now() < quiet_until {
+            if let Ok(ev) = handle.receiver().recv_timeout(Duration::from_millis(50)) {
+                panic!("non-summary .pb write should not emit engine event: {ev:?}");
+            }
+        }
+
+        // 3. Routine RefreshNow emits Snapshot with ZERO Progress events
+        handle.refresh_now();
+        let mut refresh_progress = Vec::new();
+        let mut got_refresh_snap = false;
+        let refresh_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < refresh_deadline {
+            if let Ok(ev) = handle.receiver().recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    EngineEvent::Progress(p) => refresh_progress.push(p),
+                    EngineEvent::Snapshot(snap) => {
+                        assert_eq!(snap.requests.len(), 1);
+                        got_refresh_snap = true;
+                        break;
+                    }
+                    EngineEvent::WatchStatus { .. } => {}
+                    EngineEvent::Error(e) => panic!("unexpected refresh error: {e}"),
+                }
+            }
+        }
+        assert!(got_refresh_snap, "RefreshNow must emit snapshot");
+        assert!(
+            refresh_progress.is_empty(),
+            "RefreshNow must suppress Progress events, got {refresh_progress:?}"
+        );
+
+        // 4. UpdateCustomPaths emits Snapshot + WatchStatus with ZERO Progress events
+        handle.update_custom_paths(vec![data_root.clone(), extra_root.clone()]);
+        let mut update_paths_progress = Vec::new();
+        let mut got_paths_snap = false;
+        let mut got_paths_watch = false;
+        let paths_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < paths_deadline && !(got_paths_snap && got_paths_watch) {
+            if let Ok(ev) = handle.receiver().recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    EngineEvent::Progress(p) => update_paths_progress.push(p),
+                    EngineEvent::Snapshot(snap) => {
+                        assert_eq!(snap.requests.len(), 1);
+                        got_paths_snap = true;
+                    }
+                    EngineEvent::WatchStatus { root_count, .. } => {
+                        assert_eq!(root_count, 2);
+                        got_paths_watch = true;
+                    }
+                    EngineEvent::Error(e) => panic!("unexpected update_custom_paths error: {e}"),
+                }
+            }
+        }
+        assert!(got_paths_snap && got_paths_watch);
+        assert!(
+            update_paths_progress.is_empty(),
+            "UpdateCustomPaths must suppress Progress events, got {update_paths_progress:?}"
+        );
+
+        // 5. Background live-watch WAL append publishes fresh Snapshot (< 2s) with ZERO Progress events
+        let live_start = Instant::now();
+        writer
+            .execute(
+                "INSERT INTO gen_metadata VALUES (1, ?1)",
+                [&make_gen_blob(2200, "req-2")],
+            )
+            .unwrap();
+        let mut live_progress = Vec::new();
+        let mut got_live_snap = false;
+        while live_start.elapsed() < Duration::from_secs(2) {
+            if let Ok(ev) = handle.receiver().recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    EngineEvent::Progress(p) => live_progress.push(p),
+                    EngineEvent::Snapshot(snap) if snap.requests.len() == 2 => {
+                        got_live_snap = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            got_live_snap,
+            "background live-watch update did not arrive within 2s"
+        );
+        assert!(
+            live_progress.is_empty(),
+            "background live-watch must suppress Progress events, got {live_progress:?}"
+        );
+
+        // 6. Explicit ResetCacheAndRefresh emits full foreground Progress phases AND rebuilt Snapshot
+        handle.reset_cache_and_refresh();
+        let mut reset_progress = Vec::new();
+        let mut got_reset_snap = false;
+        let reset_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < reset_deadline {
+            if let Ok(ev) = handle.receiver().recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    EngineEvent::Progress(p) => reset_progress.push(p.phase),
+                    EngineEvent::Snapshot(snap) => {
+                        assert_eq!(snap.requests.len(), 2);
+                        assert_eq!(snap.scan_stats.cached_sources, 0);
+                        got_reset_snap = true;
+                        break;
+                    }
+                    EngineEvent::WatchStatus { .. } => {}
+                    EngineEvent::Error(e) => panic!("unexpected reset error: {e}"),
+                }
+            }
+        }
+        assert!(got_reset_snap, "ResetCacheAndRefresh must publish snapshot");
+        assert!(
+            reset_progress.contains(&IndexPhase::Discovering)
+                && reset_progress.contains(&IndexPhase::Ready),
+            "ResetCacheAndRefresh must emit foreground progress phases, got {reset_progress:?}"
+        );
+
+        handle.shutdown();
+        drop(writer);
     }
 
     #[test]

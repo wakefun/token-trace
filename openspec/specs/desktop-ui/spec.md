@@ -33,11 +33,19 @@ The left sidebar SHALL display `全部 Harness` alongside detected active harnes
 - **THEN** a modal or sheet lists all 25 harnesses under `CLI 与终端 AI Harness`, `AI IDE 与桌面客户端`, and `IDE 扩展与插件 Harness`, highlighting `Google Antigravity` as active and the other 24 as planned
 
 ### Requirement: Global filter bar, live watcher status, and removable cross-filter chips
-The top filter bar SHALL synchronize filters across all tabs for time range (`今日`, `24小时`, `昨日`, `7天`, `30天`, `全部`), scope (`全部`, `主会话`, `子代理`, `上下文压缩`, `错误/重试`, `缓存异常`, `路由异动`), Model, Project/Workspace, and keyword search, displaying a live watch status pill, a manual Refresh trigger, and individually removable Cross-Filter Chips.
+The top bar and filter bar SHALL synchronize filters across all tabs for time range (`今日`, `24小时`, `昨日`, `7天`, `30天`, `全部`), scope (`全部`, `主会话`, `子代理`, `上下文压缩`, `错误/重试`, `缓存异常`, `路由异动`), Model, Project/Workspace, and keyword search, rendering a manual Refresh button, removable Cross-Filter Chips, and a live watch pill that stays steady green (`实时监听中` / `监听中`) across background updates and shows `索引中` only on initial startup or explicit cache reset.
 
 #### Scenario: Removing a cross-filter chip updates both Overview and Requests
 - **WHEN** multiple filters are active (e.g., `7天`, model `Gemini Neon (XHigh)`, and project `token-trace`) and the user clicks remove on the model chip
 - **THEN** the model constraint clears immediately while preserving `7天` and `token-trace` across both `数据概览` and `请求追踪`
+
+#### Scenario: Live watch status pill stays steady green without flicker or layout jitter during background updates
+- **WHEN** the initial analytics snapshot has been loaded with active directory watching (`实时监听中` / `监听中`) and background live-watch updates or routine manual refreshes deliver new snapshots
+- **THEN** the titlebar status pill remains continuously green with unchanged label text and horizontal bounds (never flashing amber `索引中...` or `索引中 X/Y`) while updating the displayed analytics data and scan-statistics tooltip in place
+
+#### Scenario: Initial startup and explicit cache reset display foreground indexing progress
+- **WHEN** the application is performing its initial startup scan before the first snapshot arrives, or the user explicitly triggers a local index cache reset and full rebuild in Settings
+- **THEN** the titlebar status pill displays amber `索引中` progress (with Empty State 1 `正在索引本地遥测数据` shown prior to the first snapshot) and transitions cleanly back to steady green `实时监听中` / `监听中` once the rebuilt snapshot is applied
 
 ### Requirement: Statistics Overview KPI cards, sparklines, and token composition bar
 The `数据概览` tab SHALL display four KPI summary cards each with a 32-bucket area sparkline (`请求次数` with success/error/retry counts, `累计 Token` with input/output split and cache hit rate, `生成速度 & TTFT` with Avg/Peak `tok/s` and `P50`/`P90` TTFT, and `预估等效费用 & 缓存节省` with active session/subagent counts) plus a stacked Token Composition bar (`缓存读取`, `未缓存输入`, `思考 Token`, `可见输出`).

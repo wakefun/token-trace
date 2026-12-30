@@ -65,6 +65,7 @@ pub struct ScanCoordinator {
     config: ScanConfig,
     last_roots: Vec<DiscoveredRoot>,
     last_sources: Vec<DiscoveredSource>,
+    has_published_snapshot: bool,
     swept_staging: bool,
 }
 
@@ -82,6 +83,7 @@ impl ScanCoordinator {
             config,
             last_roots: Vec::new(),
             last_sources: Vec::new(),
+            has_published_snapshot: false,
             swept_staging: false,
         }
     }
@@ -95,6 +97,7 @@ impl ScanCoordinator {
     }
 
     pub fn reset_cache(&mut self) -> std::io::Result<()> {
+        self.has_published_snapshot = false;
         let cache_path = DiskIndexCache::index_file_path(&self.config.cache_dir);
         self.cache.reset(&cache_path)
     }
@@ -110,6 +113,31 @@ impl ScanCoordinator {
     /// Executes an incremental scan: unchanged files reuse cached `SourceParseOutput` entries
     /// without opening SQLite DBs; new/modified files are parsed in parallel via `rayon`.
     pub fn run_incremental_scan<F>(&mut self, on_progress: F) -> Arc<AnalyticsSnapshot>
+    where
+        F: Fn(EngineProgress) + Send + Sync,
+    {
+        self.scan_internal(false, on_progress)
+            .expect("unconditional incremental scan always produces a snapshot")
+    }
+
+    /// Executes a change-aware incremental scan that short-circuits and returns `None` when an
+    /// initial snapshot has already been published, discovered roots are unchanged, no sources
+    /// have dirty fingerprints, and no stale cache entries need pruning.
+    pub fn run_incremental_scan_if_changed<F>(
+        &mut self,
+        on_progress: F,
+    ) -> Option<Arc<AnalyticsSnapshot>>
+    where
+        F: Fn(EngineProgress) + Send + Sync,
+    {
+        self.scan_internal(true, on_progress)
+    }
+
+    fn scan_internal<F>(
+        &mut self,
+        short_circuit_if_unchanged: bool,
+        on_progress: F,
+    ) -> Option<Arc<AnalyticsSnapshot>>
     where
         F: Fn(EngineProgress) + Send + Sync,
     {
@@ -156,6 +184,7 @@ impl ScanCoordinator {
             all_sources.extend(sources);
         }
 
+        let roots_unchanged = all_roots == self.last_roots;
         self.last_roots = all_roots;
 
         let total_sources = all_sources.len();
@@ -175,6 +204,24 @@ impl ScanCoordinator {
             } else {
                 dirty_sources.push(src);
             }
+        }
+
+        let no_stale_keys = self.cache.entries.keys().all(|k| active_keys.contains(k));
+        if short_circuit_if_unchanged
+            && self.has_published_snapshot
+            && roots_unchanged
+            && dirty_sources.is_empty()
+            && no_stale_keys
+        {
+            self.last_sources = all_sources;
+            on_progress(EngineProgress {
+                phase: IndexPhase::Ready,
+                total_sources,
+                processed_sources: total_sources,
+                cached_sources,
+                parsed_sources: 0,
+            });
+            return None;
         }
 
         on_progress(EngineProgress {
@@ -312,6 +359,7 @@ impl ScanCoordinator {
             scan_stats,
             diagnostics,
         ));
+        self.has_published_snapshot = true;
 
         on_progress(EngineProgress {
             phase: IndexPhase::Ready,
@@ -321,7 +369,7 @@ impl ScanCoordinator {
             parsed_sources: parsed_count,
         });
 
-        snapshot
+        Some(snapshot)
     }
 }
 
@@ -382,5 +430,120 @@ mod tests {
         assert_eq!(snap2.scan_stats.parsed_sources, 0);
         assert_eq!(snap2.scan_stats.cached_sources, 2);
         assert!(snap2.scan_stats.warm_cache_hit);
+    }
+
+    #[test]
+    fn incremental_scan_if_changed_short_circuits_unchanged_and_publishes_on_mutations() {
+        use std::sync::Mutex;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let data_root = workspace.path().join("antigravity_root");
+        let extra_root = workspace.path().join("antigravity_extra");
+        let cache_dir = workspace.path().join("cache");
+        std::fs::create_dir_all(data_root.join("conversations")).unwrap();
+        std::fs::create_dir_all(&extra_root).unwrap();
+
+        let c1_path = data_root.join("conversations/c1.db");
+        let c2_path = data_root.join("conversations/c2.db");
+        write_sample_conv_db(&c1_path, 1000);
+        write_sample_conv_db(&c2_path, 2000);
+
+        let cfg = ScanConfig {
+            cache_dir: cache_dir.clone(),
+            custom_paths: vec![data_root.clone()],
+            include_default_roots: false,
+        };
+        let cache_file = DiskIndexCache::index_file_path(&cache_dir);
+
+        // 1. Initial publish always returns Some(snap)
+        let mut coord = ScanCoordinator::new(cfg);
+        let snap1 = coord
+            .run_incremental_scan_if_changed(|_| {})
+            .expect("initial scan must publish snapshot");
+        assert_eq!(snap1.requests.len(), 2);
+        assert_eq!(snap1.scan_stats.parsed_sources, 2);
+        assert!(cache_file.is_file());
+
+        // 2. Unchanged scan short-circuits to None without rewriting DiskIndexCache or finalizing
+        std::fs::remove_file(&cache_file).unwrap();
+        let phases = Mutex::new(Vec::new());
+        let no_op = coord.run_incremental_scan_if_changed(|p| {
+            phases.lock().unwrap().push(p.phase);
+        });
+        assert!(no_op.is_none(), "unchanged scan must short-circuit to None");
+        assert!(
+            !cache_file.exists(),
+            "short-circuited scan must not rewrite disk index cache"
+        );
+        let recorded = phases.into_inner().unwrap();
+        assert_eq!(recorded, vec![IndexPhase::Discovering, IndexPhase::Ready]);
+
+        // 3. Dirty source change publishes Some(snap) and persists cache
+        let c3_path = data_root.join("conversations/c3.db");
+        write_sample_conv_db(&c3_path, 3000);
+        let snap_dirty = coord
+            .run_incremental_scan_if_changed(|_| {})
+            .expect("dirty source must publish snapshot");
+        assert_eq!(snap_dirty.requests.len(), 3);
+        assert_eq!(snap_dirty.scan_stats.parsed_sources, 1);
+        assert_eq!(snap_dirty.scan_stats.cached_sources, 2);
+        assert!(cache_file.is_file());
+        assert!(coord.run_incremental_scan_if_changed(|_| {}).is_none());
+
+        // 4. Pruned source (deleted file) publishes Some(snap)
+        for suffix in ["", "-wal", "-shm"] {
+            let p = PathBuf::from(format!("{}{}", c2_path.display(), suffix));
+            let _ = std::fs::remove_file(p);
+        }
+        let snap_pruned = coord
+            .run_incremental_scan_if_changed(|_| {})
+            .expect("pruned source must publish snapshot");
+        assert_eq!(snap_pruned.requests.len(), 2);
+        assert_eq!(snap_pruned.scan_stats.parsed_sources, 0);
+        assert!(coord.run_incremental_scan_if_changed(|_| {}).is_none());
+
+        // 5. Root-list change (even adding an empty root) publishes Some(snap)
+        coord.update_custom_paths(vec![data_root.clone(), extra_root.clone()]);
+        let snap_roots = coord
+            .run_incremental_scan_if_changed(|_| {})
+            .expect("root change must publish snapshot even with 0 dirty sources");
+        assert_eq!(snap_roots.requests.len(), 2);
+        assert_eq!(coord.last_roots().len(), 2);
+        assert!(coord.run_incremental_scan_if_changed(|_| {}).is_none());
+
+        // 6. Post-reset_cache clears has_published_snapshot and forces full rebuild
+        coord.reset_cache().unwrap();
+        assert!(!cache_file.exists());
+        let snap_rebuilt = coord
+            .run_incremental_scan_if_changed(|_| {})
+            .expect("post-reset_cache scan must always publish snapshot");
+        assert_eq!(snap_rebuilt.requests.len(), 2);
+        assert_eq!(snap_rebuilt.scan_stats.parsed_sources, 2);
+        assert_eq!(snap_rebuilt.scan_stats.cached_sources, 0);
+        assert!(coord.run_incremental_scan_if_changed(|_| {}).is_none());
+    }
+
+    #[test]
+    fn incremental_scan_if_changed_publishes_initial_and_post_reset_on_empty_corpus() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cfg = ScanConfig {
+            cache_dir: workspace.path().join("cache"),
+            custom_paths: vec![],
+            include_default_roots: false,
+        };
+
+        let mut coord = ScanCoordinator::new(cfg);
+        let snap1 = coord
+            .run_incremental_scan_if_changed(|_| {})
+            .expect("initial empty scan must still publish snapshot");
+        assert!(snap1.requests.is_empty());
+        assert!(coord.run_incremental_scan_if_changed(|_| {}).is_none());
+
+        coord.reset_cache().unwrap();
+        let snap2 = coord
+            .run_incremental_scan_if_changed(|_| {})
+            .expect("post-reset_cache empty scan must publish snapshot");
+        assert!(snap2.requests.is_empty());
+        assert!(coord.run_incremental_scan_if_changed(|_| {}).is_none());
     }
 }

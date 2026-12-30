@@ -1,5 +1,5 @@
 use cpui::{App, AppControl, Key, Shortcut, Ui};
-use token_trace_engine::{EngineEvent, EngineHandle, ResolvedTheme};
+use token_trace_engine::{EngineHandle, ResolvedTheme};
 
 use crate::detail_sheet::render_request_detail_sheet;
 use crate::empty_states::render_empty_or_loading_if_needed;
@@ -7,7 +7,7 @@ use crate::overview::render_overview;
 use crate::requests::render_requests_table;
 use crate::settings_sheet::render_settings_sheet;
 use crate::sidebar::{render_harness_catalog_sheet, render_sidebar};
-use crate::state::{ActiveTab, TokenTraceApp, WatchStatus};
+use crate::state::{ActiveTab, TokenTraceApp};
 use crate::theme::{TokenPalette, appearance_for_mode, build_cpui_theme};
 use crate::topbar::{render_filter_bar, render_title_bar};
 use crate::update_dialog::render_update_dialog;
@@ -33,37 +33,8 @@ impl App for TokenTraceApp {
         }
 
         // Drain all queued background engine events strictly in `App::update` (never unconditionally in `App::ui`).
-        let mut latest_snapshot = None;
-        if let Some(engine) = &self.engine {
-            while let Ok(ev) = engine.try_recv() {
-                match ev {
-                    EngineEvent::Progress(p) => {
-                        self.indexing_progress = Some(p);
-                    }
-                    EngineEvent::Snapshot(snap) => {
-                        latest_snapshot = Some(snap);
-                    }
-                    EngineEvent::WatchStatus {
-                        watching,
-                        root_count,
-                        message,
-                    } => {
-                        self.watch_status = WatchStatus {
-                            watching,
-                            root_count,
-                            message,
-                        };
-                    }
-                    EngineEvent::Error(err) => {
-                        self.last_engine_error = Some(err);
-                    }
-                }
-            }
-        }
-
-        if let Some(snap) = latest_snapshot {
-            self.apply_snapshot(snap);
-        } else if self.slice_dirty {
+        self.poll_engine_events();
+        if self.slice_dirty {
             self.rebuild_view_slice();
         }
 

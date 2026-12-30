@@ -163,8 +163,8 @@ test('packaging scripts have LF-only line endings', () => {
 });
 
 test('offline 7-package staging + npm pack + verify-npm-packages succeeds in isolated temp dir', () => {
-  assert.equal(ACTIVE_VERSION, '0.3.0');
-  assert.equal(ACTIVE_TAG, 'v0.3.0');
+  assert.equal(ACTIVE_VERSION, '0.3.1');
+  assert.equal(ACTIVE_TAG, 'v0.3.1');
 
   const tmp = makeTempDir('tt-pack-offline-');
   try {

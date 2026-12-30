@@ -2673,3 +2673,558 @@ fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_
     assert!(h.find(Role::Label, "项目").is_some());
     assert!(h.find(Role::Label, "工作区路径").is_some());
 }
+
+fn rect_has_green_success_pixels(snap: &Snapshot, rect: cpui::Rect) -> bool {
+    let x0 = (rect.x.floor().max(0.0) as u32).min(snap.width);
+    let y0 = (rect.y.floor().max(0.0) as u32).min(snap.height);
+    let x1 = ((rect.x + rect.w).ceil().max(0.0) as u32).min(snap.width);
+    let y1 = ((rect.y + rect.h).ceil().max(0.0) as u32).min(snap.height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = snap.pixels[(y * snap.width + x) as usize];
+            let r = ((p >> 16) & 0xff) as i32;
+            let g = ((p >> 8) & 0xff) as i32;
+            let b = (p & 0xff) as i32;
+            // Light `#16A34A` (22, 163, 74) / Dark `#22C55E` (34, 197, 94)
+            if g - r >= 40 && g - b >= 20 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rect_has_amber_warning_pixels(snap: &Snapshot, rect: cpui::Rect) -> bool {
+    let x0 = (rect.x.floor().max(0.0) as u32).min(snap.width);
+    let y0 = (rect.y.floor().max(0.0) as u32).min(snap.height);
+    let x1 = ((rect.x + rect.w).ceil().max(0.0) as u32).min(snap.width);
+    let y1 = ((rect.y + rect.h).ceil().max(0.0) as u32).min(snap.height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = snap.pixels[(y * snap.width + x) as usize];
+            let r = ((p >> 16) & 0xff) as i32;
+            let g = ((p >> 8) & 0xff) as i32;
+            let b = (p & 0xff) as i32;
+            // Light `#D97706` (217, 119, 6) / Dark `#F59E0B` (245, 158, 11)
+            if r - g >= 30 && g - b >= 30 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_live_update_snapshot(
+    extra_requests: usize,
+    scan_stats: ScanStats,
+) -> Arc<AnalyticsSnapshot> {
+    let now_ms = fixed_now().timestamp_millis();
+    let mut sessions = HashMap::new();
+    sessions.insert(
+        "conv-live".to_string(),
+        SessionMetadata {
+            conversation_id: "conv-live".to_string(),
+            harness: Some(HarnessId::GoogleAntigravity),
+            sub_source: Some(SubSource::Desktop),
+            title: Some("实时监听稳态测试会话".to_string()),
+            workspace_path: Some(r"E:\work\token-trace".to_string()),
+            git_branch: Some("main".to_string()),
+            source_path: r"C:\data\conv-live.db".to_string(),
+            ..Default::default()
+        },
+    );
+
+    let mut raw = Vec::new();
+    for idx in 0..=extra_requests {
+        raw.push(RawRequestRecord {
+            event_id: format!("ev-live-{idx}"),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-live".to_string(),
+            execution_id: Some(format!("exec-live-{idx}")),
+            provider_request_id: Some(format!("req-live-{idx}")),
+            provider_response_id: None,
+            gen_index: idx as u32,
+            timestamp_ms: now_ms - (10 - idx.min(9) as i64) * 1_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-live".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Neon (XHigh)".to_string(),
+            model_enum: Some(1535),
+            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model_full: None,
+            api_provider: Some("google-antigravity".to_string()),
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(1_000, 10_000, 0, 500, 200, 300, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(400),
+                streaming_ms: Some(1_600),
+                total_duration_ms: Some(2_000),
+            },
+            context_window: None,
+            status: RequestStatus::Success,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: r"C:\data\conv-live.db".to_string(),
+            from_fallback: false,
+        });
+    }
+
+    let mut detected = HashSet::new();
+    detected.insert(HarnessId::GoogleAntigravity);
+    Arc::new(build_snapshot_with_tz(
+        raw,
+        sessions,
+        &detected,
+        scan_stats,
+        vec![],
+        &Local,
+    ))
+}
+
+#[test]
+fn live_watch_pill_stays_steady_green_without_jitter_across_background_updates_and_resets_foreground()
+ {
+    use token_trace::topbar::format_watch_status_tooltip;
+    use token_trace_engine::EngineEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+
+    // 1. Initial startup: Empty State 1 + amber `索引中...` / `索引中 X/Y` titlebar pill
+    let mut startup_app = TokenTraceApp::new_indexing_headless(
+        EngineProgress {
+            phase: IndexPhase::Discovering,
+            total_sources: 0,
+            processed_sources: 0,
+            cached_sources: 0,
+            parsed_sources: 0,
+        },
+        settings_path.clone(),
+    );
+    startup_app.fixed_now_ms = Some(fixed_now().timestamp_millis());
+    startup_app.filter.time_range = TimeRangePreset::All;
+    let mut h = make_harness(startup_app);
+
+    assert!(h.app.is_initial_indexing());
+    assert!(h.app.is_refreshing());
+    assert!(h.find(Role::Label, "正在索引本地遥测数据").is_some());
+    let startup_pill = h
+        .find(Role::Label, "索引中...")
+        .expect("initial startup must show amber `索引中...` pill");
+    assert!(rect_has_amber_warning_pixels(
+        h.snapshot(),
+        startup_pill.rect()
+    ));
+    assert!(!rect_has_green_success_pixels(
+        h.snapshot(),
+        startup_pill.rect()
+    ));
+
+    h.app
+        .handle_engine_event(EngineEvent::Progress(EngineProgress {
+            phase: IndexPhase::Parsing,
+            total_sources: 48,
+            processed_sources: 12,
+            cached_sources: 10,
+            parsed_sources: 2,
+        }));
+    h.frame();
+    assert!(h.find(Role::Label, "正在索引本地遥测数据").is_some());
+    let startup_progress_pill = h
+        .find(Role::Label, "索引中 12/48")
+        .expect("initial startup progress must show `索引中 12/48`");
+    assert!(rect_has_amber_warning_pixels(
+        h.snapshot(),
+        startup_progress_pill.rect()
+    ));
+
+    // 2. First snapshot arrives -> steady green `实时监听中` pill, Empty State 1 dismissed
+    let snap1 = build_live_update_snapshot(
+        0,
+        ScanStats {
+            duration_ms: 42,
+            total_sources: 48,
+            cached_sources: 46,
+            parsed_sources: 2,
+            failed_sources: 0,
+            staged_wal_sources: 0,
+            warm_cache_hit: false,
+        },
+    );
+    h.app
+        .handle_engine_event(EngineEvent::Progress(EngineProgress {
+            phase: IndexPhase::Ready,
+            total_sources: 48,
+            processed_sources: 48,
+            cached_sources: 46,
+            parsed_sources: 2,
+        }));
+    h.app.handle_engine_event(EngineEvent::Snapshot(snap1));
+    h.app.handle_engine_event(EngineEvent::WatchStatus {
+        watching: true,
+        root_count: 2,
+        message: "实时监控中 (2 个目录)".to_string(),
+    });
+    h.frame();
+
+    assert!(!h.app.is_initial_indexing());
+    assert!(!h.app.is_refreshing());
+    assert!(h.find(Role::Label, "正在索引本地遥测数据").is_none());
+    assert_eq!(h.app.snapshot.requests.len(), 1);
+    assert_eq!(h.app.view.filtered_indices.len(), 1);
+
+    let pill_before = h
+        .find(Role::Label, "实时监听中")
+        .expect("post-startup watching pill must display `实时监听中`");
+    let pill_rect_before = pill_before.rect();
+    let refresh_rect_before = h.find(Role::Button, "刷新").unwrap().rect();
+    assert!(rect_has_green_success_pixels(
+        h.snapshot(),
+        pill_rect_before
+    ));
+    assert!(!rect_has_amber_warning_pixels(
+        h.snapshot(),
+        pill_rect_before
+    ));
+    let tooltip_before = format_watch_status_tooltip(&h.app);
+    assert!(tooltip_before.contains("最近扫描 42 ms（源文件 48，缓存命中 46，新解析 2）"));
+
+    // 3. Background live-watch update (+ defense-in-depth stray Progress events):
+    //    pill MUST remain steady green `实时监听中` with zero amber flash and invariant horizontal bounds
+    for phase in [
+        IndexPhase::Discovering,
+        IndexPhase::HydratingCache,
+        IndexPhase::Parsing,
+        IndexPhase::Finalizing,
+    ] {
+        h.app
+            .handle_engine_event(EngineEvent::Progress(EngineProgress {
+                phase,
+                total_sources: 49,
+                processed_sources: 24,
+                cached_sources: 48,
+                parsed_sources: 1,
+            }));
+        h.frame();
+
+        assert!(!h.app.is_refreshing());
+        assert!(h.find(Role::Label, "索引中...").is_none());
+        assert!(h.find(Role::Label, "索引中 24/49").is_none());
+        let pill_now = h
+            .find(Role::Label, "实时监听中")
+            .expect("stray background progress must not switch pill away from `实时监听中`");
+        let rect_now = pill_now.rect();
+        assert!(rect_has_green_success_pixels(h.snapshot(), rect_now));
+        assert!(!rect_has_amber_warning_pixels(h.snapshot(), rect_now));
+        assert!((rect_now.x - pill_rect_before.x).abs() < 0.01);
+        assert!((rect_now.w - pill_rect_before.w).abs() < 0.01);
+    }
+
+    let snap2 = build_live_update_snapshot(
+        2,
+        ScanStats {
+            duration_ms: 19,
+            total_sources: 49,
+            cached_sources: 48,
+            parsed_sources: 1,
+            failed_sources: 0,
+            staged_wal_sources: 1,
+            warm_cache_hit: false,
+        },
+    );
+    h.app.handle_engine_event(EngineEvent::Snapshot(snap2));
+    h.frame();
+
+    assert_eq!(h.app.snapshot.requests.len(), 3);
+    assert_eq!(h.app.view.filtered_indices.len(), 3);
+    let pill_after_live = h
+        .find(Role::Label, "实时监听中")
+        .expect("background snapshot must preserve `实时监听中`");
+    let pill_rect_after_live = pill_after_live.rect();
+    let refresh_rect_after_live = h.find(Role::Button, "刷新").unwrap().rect();
+    assert!(rect_has_green_success_pixels(
+        h.snapshot(),
+        pill_rect_after_live
+    ));
+    assert!(!rect_has_amber_warning_pixels(
+        h.snapshot(),
+        pill_rect_after_live
+    ));
+    assert!(
+        (pill_rect_after_live.x - pill_rect_before.x).abs() < 0.01
+            && (pill_rect_after_live.w - pill_rect_before.w).abs() < 0.01,
+        "status pill horizontal bounds must not jitter ({pill_rect_before:?} -> {pill_rect_after_live:?})"
+    );
+    assert!(
+        (refresh_rect_after_live.x - refresh_rect_before.x).abs() < 0.01
+            && (refresh_rect_after_live.w - refresh_rect_before.w).abs() < 0.01,
+        "adjacent titlebar controls must not jitter ({refresh_rect_before:?} -> {refresh_rect_after_live:?})"
+    );
+    let tooltip_after_live = format_watch_status_tooltip(&h.app);
+    assert!(tooltip_after_live.contains("最近扫描 19 ms（源文件 49，缓存命中 48，新解析 1）"));
+
+    // 4. Explicit cache reset enters foreground amber `索引中` progress (keeping Overview visible)
+    //    and returns cleanly to steady green `实时监听中` with original horizontal bounds once rebuilt
+    h.app.begin_foreground_rebuild();
+    h.frame();
+    assert!(h.app.is_refreshing());
+    assert!(!h.app.is_initial_indexing());
+    assert!(
+        h.find(Role::Label, "正在索引本地遥测数据").is_none(),
+        "post-startup cache reset must keep workspace visible instead of returning to Empty State 1"
+    );
+    let reset_pill = h
+        .find(Role::Label, "索引中...")
+        .expect("explicit cache reset must show amber `索引中...` pill");
+    assert!(rect_has_amber_warning_pixels(
+        h.snapshot(),
+        reset_pill.rect()
+    ));
+
+    h.app
+        .handle_engine_event(EngineEvent::Progress(EngineProgress {
+            phase: IndexPhase::Parsing,
+            total_sources: 49,
+            processed_sources: 20,
+            cached_sources: 0,
+            parsed_sources: 20,
+        }));
+    h.frame();
+    let reset_progress_pill = h
+        .find(Role::Label, "索引中 20/49")
+        .expect("explicit cache reset must show `索引中 20/49`");
+    assert!(rect_has_amber_warning_pixels(
+        h.snapshot(),
+        reset_progress_pill.rect()
+    ));
+
+    let snap3 = build_live_update_snapshot(
+        2,
+        ScanStats {
+            duration_ms: 85,
+            total_sources: 49,
+            cached_sources: 0,
+            parsed_sources: 49,
+            failed_sources: 0,
+            staged_wal_sources: 0,
+            warm_cache_hit: false,
+        },
+    );
+    h.app.handle_engine_event(EngineEvent::Snapshot(snap3));
+    h.frame();
+
+    assert!(!h.app.foreground_rebuild_in_flight);
+    assert!(!h.app.is_refreshing());
+    let pill_rebuilt = h
+        .find(Role::Label, "实时监听中")
+        .expect("completed cache rebuild must return cleanly to `实时监听中`");
+    assert!(rect_has_green_success_pixels(
+        h.snapshot(),
+        pill_rebuilt.rect()
+    ));
+    assert!(!rect_has_amber_warning_pixels(
+        h.snapshot(),
+        pill_rebuilt.rect()
+    ));
+    assert!((pill_rebuilt.rect().x - pill_rect_before.x).abs() < 0.01);
+    assert!((pill_rebuilt.rect().w - pill_rect_before.w).abs() < 0.01);
+    assert!(
+        format_watch_status_tooltip(&h.app)
+            .contains("最近扫描 85 ms（源文件 49，缓存命中 0，新解析 49）")
+    );
+
+    // 5. Compact titlebar width (1080x860 -> `监听中`) stays steady green with invariant horizontal bounds
+    let compact_snap = build_live_update_snapshot(
+        0,
+        ScanStats {
+            duration_ms: 15,
+            total_sources: 12,
+            cached_sources: 12,
+            parsed_sources: 0,
+            failed_sources: 0,
+            staged_wal_sources: 0,
+            warm_cache_hit: true,
+        },
+    );
+    let compact_app = TokenTraceApp::with_snapshot(
+        compact_snap,
+        AppSettings {
+            default_time_range: TimeRangePreset::All,
+            ..Default::default()
+        },
+        settings_path,
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut ch = make_harness_with_size(compact_app, 1080, 860);
+    let compact_before = ch
+        .find(Role::Label, "监听中")
+        .expect("compact titlebar must show `监听中`")
+        .rect();
+    assert!(rect_has_green_success_pixels(ch.snapshot(), compact_before));
+
+    ch.app
+        .handle_engine_event(EngineEvent::Progress(EngineProgress {
+            phase: IndexPhase::Parsing,
+            total_sources: 12,
+            processed_sources: 6,
+            cached_sources: 6,
+            parsed_sources: 6,
+        }));
+    ch.app
+        .handle_engine_event(EngineEvent::Snapshot(build_live_update_snapshot(
+            1,
+            ScanStats {
+                duration_ms: 18,
+                total_sources: 13,
+                cached_sources: 12,
+                parsed_sources: 1,
+                failed_sources: 0,
+                staged_wal_sources: 0,
+                warm_cache_hit: false,
+            },
+        )));
+    ch.frame();
+    assert!(ch.find(Role::Label, "索引中").is_none());
+    let compact_after = ch
+        .find(Role::Label, "监听中")
+        .expect("compact titlebar must stay `监听中` across background updates")
+        .rect();
+    assert!(rect_has_green_success_pixels(ch.snapshot(), compact_after));
+    assert!(!rect_has_amber_warning_pixels(ch.snapshot(), compact_after));
+    assert!((compact_after.x - compact_before.x).abs() < 0.01);
+    assert!((compact_after.w - compact_before.w).abs() < 0.01);
+}
+
+#[test]
+fn live_engine_background_update_and_reset_cache_in_headless_app() {
+    use token_trace::topbar::format_watch_status_tooltip;
+    use token_trace_engine::EngineHandle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_root = dir.path().join("antigravity");
+    let cache_dir = dir.path().join("cache");
+    let settings_path = dir.path().join("settings.json");
+    let log_dir = data_root
+        .join("brain")
+        .join("conv-live-ui")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let transcript_path = log_dir.join("transcript.jsonl");
+    let line1 = format!(
+        r#"{{"model":"Gemini Neon (XHigh)","requestId":"req-ui-1","timestampMs":{},"usage":{{"inputTokens":1200,"outputTokens":300,"cacheReadTokens":4000}}}}"#,
+        now_ms - 5_000
+    );
+    std::fs::write(&transcript_path, format!("{line1}\n")).unwrap();
+
+    let mut app = TokenTraceApp::new_indexing_headless(
+        EngineProgress {
+            phase: IndexPhase::Discovering,
+            total_sources: 0,
+            processed_sources: 0,
+            cached_sources: 0,
+            parsed_sources: 0,
+        },
+        settings_path,
+    );
+    app.filter.time_range = TimeRangePreset::All;
+    app.scan_config = ScanConfig {
+        cache_dir,
+        custom_paths: vec![data_root],
+        include_default_roots: false,
+    };
+    app.engine = Some(EngineHandle::spawn(app.scan_config.clone(), || {}));
+
+    let mut h = make_harness(app);
+
+    // Wait for initial startup snapshot + watch status
+    let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < startup_deadline {
+        if h.app.poll_engine_events() {
+            h.frame();
+        }
+        if h.app.has_received_snapshot && h.app.watch_status.watching {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.frame();
+    assert!(h.app.has_received_snapshot);
+    assert!(h.app.watch_status.watching);
+    assert_eq!(h.app.snapshot.requests.len(), 1);
+    let baseline_rect = h
+        .find(Role::Label, "实时监听中")
+        .expect("live engine must reach steady `实时监听中`")
+        .rect();
+    assert!(rect_has_green_success_pixels(h.snapshot(), baseline_rect));
+
+    // Append second turn to transcript.jsonl -> background live update must NEVER flip `is_refreshing()`
+    let line2 = format!(
+        r#"{{"model":"Gemini Neon (XHigh)","requestId":"req-ui-2","timestampMs":{},"usage":{{"inputTokens":1500,"outputTokens":450,"cacheReadTokens":5000}}}}"#,
+        now_ms - 1_000
+    );
+    std::fs::write(&transcript_path, format!("{line1}\n{line2}\n")).unwrap();
+
+    let live_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < live_deadline {
+        if h.app.poll_engine_events() {
+            h.frame();
+            assert!(
+                !h.app.is_refreshing(),
+                "background live-watch update must never set is_refreshing()"
+            );
+            let pill = h
+                .find(Role::Label, "实时监听中")
+                .expect("live-watch update must keep `实时监听中` pill");
+            assert!((pill.rect().x - baseline_rect.x).abs() < 0.01);
+            assert!((pill.rect().w - baseline_rect.w).abs() < 0.01);
+        }
+        if h.app.snapshot.requests.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(h.app.snapshot.requests.len(), 2);
+    assert!(format_watch_status_tooltip(&h.app).contains("新解析 1"));
+
+    // Explicit `trigger_reset_cache` with live engine enters foreground rebuild immediately and returns to steady green
+    h.app.trigger_reset_cache();
+    h.frame();
+    assert!(h.app.foreground_rebuild_in_flight);
+    assert!(h.app.is_refreshing());
+    assert!(h.find(Role::Label, "索引中...").is_some());
+
+    let reset_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < reset_deadline {
+        if h.app.poll_engine_events() {
+            h.frame();
+        }
+        if !h.app.foreground_rebuild_in_flight && !h.app.is_refreshing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.frame();
+    assert!(!h.app.foreground_rebuild_in_flight);
+    assert!(!h.app.is_refreshing());
+    assert_eq!(h.app.snapshot.requests.len(), 2);
+    let rebuilt_rect = h
+        .find(Role::Label, "实时监听中")
+        .expect("post-reset rebuild must return to steady `实时监听中`")
+        .rect();
+    assert!(rect_has_green_success_pixels(h.snapshot(), rebuilt_rect));
+    assert!((rebuilt_rect.x - baseline_rect.x).abs() < 0.01);
+    assert!((rebuilt_rect.w - baseline_rect.w).abs() < 0.01);
+
+    if let Some(mut engine) = h.app.engine.take() {
+        engine.shutdown();
+    }
+}

@@ -7,6 +7,18 @@ use crate::icon::brand_icon_bitmap;
 use crate::state::{ActiveTab, TokenTraceApp};
 use crate::theme::TokenPalette;
 
+/// Formats the hover tooltip text for the titlebar live watcher status pill.
+pub fn format_watch_status_tooltip(app: &TokenTraceApp) -> String {
+    format!(
+        "{} · 最近扫描 {} ms（源文件 {}，缓存命中 {}，新解析 {}）",
+        app.watch_status.message,
+        app.snapshot.scan_stats.duration_ms,
+        app.snapshot.scan_stats.total_sources,
+        app.snapshot.scan_stats.cached_sources,
+        app.snapshot.scan_stats.parsed_sources
+    )
+}
+
 /// Renders the integrated native titlebar + primary navigation tabs + toolbar actions.
 pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &TokenPalette) {
     // Handle completed CSV / JSON save dialogs
@@ -74,14 +86,7 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
     } else {
         "离线静态".to_string()
     };
-    let watch_tooltip = format!(
-        "{} · 最近扫描 {} ms（源文件 {}，缓存命中 {}，新解析 {}）",
-        app.watch_status.message,
-        app.snapshot.scan_stats.duration_ms,
-        app.snapshot.scan_stats.total_sources,
-        app.snapshot.scan_stats.cached_sources,
-        app.snapshot.scan_stats.parsed_sources
-    );
+    let watch_tooltip = format_watch_status_tooltip(app);
     let theme_mode = app.settings.theme;
     let has_rows = !app.view.filtered_indices.is_empty();
     let row_gap = if compact { 6 } else { 10 };
