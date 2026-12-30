@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use cpui::{FileDialog, IconName, Side, Tone, Ui};
 use token_trace_core::{TimeRangePreset, UnitMode};
-use token_trace_engine::ThemeMode;
+use token_trace_engine::{TableDensity, ThemeMode};
 
+use crate::components::{StatusCapsuleExt, TokenUiExt};
 use crate::state::TokenTraceApp;
 use crate::theme::TokenPalette;
 use crate::updater::UpdateUiState;
@@ -19,11 +20,13 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
     let mut next_theme = app.settings.theme;
     let mut next_unit = app.settings.unit_mode;
     let mut next_default_range = app.settings.default_time_range;
+    let mut next_density = app.settings.request_table_density;
     let mut next_auto_check = app.settings.auto_check_updates;
     let mut remove_idx: Option<usize> = None;
     let mut add_typed_path = false;
     let mut browse_folder = false;
     let mut reset_cache = false;
+    let mut reset_layout = false;
     let mut do_manual_update_check = false;
     let mut do_open_update_dialog = false;
     let mut close_sheet = false;
@@ -37,23 +40,23 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
 
     ui.sheet("settings")
         .title("设置与数据源")
-        .description("配置界面外观、数字单位、软件更新、自定义扫描目录与本地增量索引缓存")
+        .description("配置界面外观、请求列表布局、软件更新、自定义扫描目录与本地增量索引缓存")
         .side(Side::Right)
         .size(480)
         .children(|ui| {
-            ui.scroll().fill().scrollbar_gutter().gap(16).children(|ui| {
-                // Section 1: Display Preferences
-                ui.column()
-                    .w_fill()
-                    .p(14)
-                    .gap(12)
-                    .bg(palette.surface)
-                    .border(1, palette.border)
-                    .rounded(10)
+            ui.scroll().fill().scrollbar_gutter().gap(14).children(|ui| {
+                // Section 1: Display, Table Density & Layout Preferences
+                ui.telemetry_surface(palette)
+                    .accent_bar(palette.prism_blue)
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(12.0)
                     .children(|ui| {
-                        ui.text("界面与单位偏好")
-                            .font_semibold()
-                            .text_color(palette.text_primary);
+                        ui.section_header("界面与单位偏好", palette)
+                            .icon(IconName::Sparkle)
+                            .icon_color(palette.prism_blue)
+                            .title_size(13.5)
+                            .show();
 
                         ui.column().w_fill().gap(6).children(|ui| {
                             ui.row()
@@ -120,27 +123,73 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                 ];
                                 ui.select(&mut next_default_range, &opts).w(110);
                             });
-                    });
 
-                // Section 2: Software Updates
-                ui.column()
-                    .w_fill()
-                    .p(14)
-                    .gap(10)
-                    .bg(palette.surface)
-                    .border(1, palette.border)
-                    .rounded(10)
-                    .children(|ui| {
+                        ui.separator();
+
                         ui.row()
                             .w_fill()
                             .justify_between()
                             .items_center()
                             .children(|ui| {
-                                ui.text("软件更新")
-                                    .font_semibold()
-                                    .text_color(palette.text_primary);
-                                ui.badge(concat!("v", env!("CARGO_PKG_VERSION")))
-                                    .tone(Tone::Accent);
+                                ui.column().gap(2).children(|ui| {
+                                    ui.text("请求列表密度").font_medium();
+                                    ui.text("切换请求追踪表格的行垂直呼吸感（紧凑 / 舒适）")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                ui.segmented(&mut next_density)
+                                    .small()
+                                    .aria_label("请求列表密度")
+                                    .children(|g| {
+                                        g.item(TableDensity::Compact, "紧凑");
+                                        g.item(TableDensity::Comfortable, "舒适");
+                                    });
+                            });
+
+                        ui.separator();
+
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    ui.text("窗口与列宽布局").font_medium();
+                                    ui.text("恢复 1540×920 默认窗口尺寸并清除自定义列宽")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                                if ui
+                                    .button("重置窗口与列宽布局")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::RotateCcw)
+                                    .clicked()
+                                {
+                                    reset_layout = true;
+                                }
+                            });
+                    });
+
+                // Section 2: Software Updates
+                ui.telemetry_surface(palette)
+                    .accent_bar(palette.prism_cyan)
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(10.0)
+                    .children(|ui| {
+                        ui.section_header("软件更新", palette)
+                            .icon(IconName::Download)
+                            .icon_color(palette.prism_cyan)
+                            .title_size(13.5)
+                            .actions(|ui| {
+                                ui.status_capsule(
+                                    concat!("v", env!("CARGO_PKG_VERSION")),
+                                    palette.accent,
+                                )
+                                .mono(true)
+                                .compact(true);
                             });
 
                         ui.column().w_fill().gap(4).children(|ui| {
@@ -181,6 +230,7 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                             .p(9)
                             .gap(8)
                             .bg(palette.surface_elevated)
+                            .border(1, palette.border_subtle)
                             .rounded(6)
                             .items_center()
                             .children(|ui| {
@@ -223,24 +273,18 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                     });
 
                 // Section 3: Custom Scan Paths
-                ui.column()
-                    .w_fill()
-                    .p(14)
-                    .gap(10)
-                    .bg(palette.surface)
-                    .border(1, palette.border)
-                    .rounded(10)
+                ui.telemetry_surface(palette)
+                    .accent_bar(palette.prism_violet)
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(10.0)
                     .children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .justify_between()
-                            .items_center()
-                            .children(|ui| {
-                                ui.text("自定义扫描目录")
-                                    .font_semibold()
-                                    .text_color(palette.text_primary);
-                                ui.badge(format!("{} 个", custom_paths.len())).tone(Tone::Neutral);
-                            });
+                        ui.section_header("自定义扫描目录", palette)
+                            .icon(IconName::FolderOpen)
+                            .icon_color(palette.prism_violet)
+                            .badge(format!("{} 个", custom_paths.len()), Tone::Neutral)
+                            .title_size(13.5)
+                            .show();
 
                         ui.text("除默认检测目录（~/.gemini/antigravity、~/.gemini/antigravity-cli）外，可追加额外目录。")
                             .text_size(11.5)
@@ -280,6 +324,7 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                 .w_fill()
                                 .p(10)
                                 .bg(palette.surface_elevated)
+                                .border(1, palette.border_subtle)
                                 .rounded(6)
                                 .children(|ui| {
                                     ui.text("暂无自定义目录（当前仅扫描系统默认路径）")
@@ -295,6 +340,7 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                         .py(6)
                                         .gap(8)
                                         .bg(palette.surface_elevated)
+                                        .border(1, palette.border_subtle)
                                         .rounded(6)
                                         .items_center()
                                         .children(|ui| {
@@ -321,18 +367,18 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                         }
                     });
 
-                // Section 3: Incremental Disk Index Cache
-                ui.column()
-                    .w_fill()
-                    .p(14)
-                    .gap(10)
-                    .bg(palette.surface)
-                    .border(1, palette.border)
-                    .rounded(10)
+                // Section 4: Incremental Disk Index Cache
+                ui.telemetry_surface(palette)
+                    .accent_bar(palette.prism_pink)
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(10.0)
                     .children(|ui| {
-                        ui.text("本地增量索引缓存")
-                            .font_semibold()
-                            .text_color(palette.text_primary);
+                        ui.section_header("本地增量索引缓存", palette)
+                            .icon(IconName::Database)
+                            .icon_color(palette.prism_pink)
+                            .title_size(13.5)
+                            .show();
 
                         ui.row().w_fill().gap(12).children(|ui| {
                             ui.text(format!(
@@ -375,25 +421,25 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                     });
 
                 // Privacy & Zero-Intrusion assurance banner
-                ui.row()
-                    .w_fill()
-                    .p(12)
-                    .gap(8)
+                ui.telemetry_surface(palette)
+                    .px(12.0)
+                    .py(10.0)
+                    .rounded(8.0)
                     .bg(palette.success.alpha(0.08))
-                    .border(1, palette.success.alpha(0.28))
-                    .rounded(8)
-                    .items_center()
+                    .border_color(palette.success.alpha(0.28))
                     .children(|ui| {
-                        ui.icon(IconName::ShieldCheck)
-                            .size(16)
-                            .text_color(palette.success);
-                        ui.text("零侵入只读保证：所有 SQLite 均以 immutable=1 或临时目录快照读取，绝不在被监控目录生成 -wal / -shm / -journal 文件。")
-                            .text_size(11.5)
-                            .text_color(palette.text_secondary);
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.icon(IconName::ShieldCheck)
+                                .size(16)
+                                .text_color(palette.success);
+                            ui.text("零侵入只读保证：所有 SQLite 均以 immutable=1 或临时目录快照读取，绝不在被监控目录生成 -wal / -shm / -journal 文件。")
+                                .text_size(11.5)
+                                .text_color(palette.text_secondary);
+                        });
                     });
             });
 
-            ui.row().w_fill().pt(8).justify_end().children(|ui| {
+            ui.row().w_fill().pt(8).justify_start().children(|ui| {
                 if ui.button("完成").primary().small().clicked() {
                     close_sheet = true;
                 }
@@ -410,8 +456,14 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
         app.settings.default_time_range = next_default_range;
         app.persist_settings();
     }
+    if next_density != app.settings.request_table_density {
+        app.set_request_table_density(next_density);
+    }
     if next_auto_check != app.settings.auto_check_updates {
         app.set_auto_check_updates(next_auto_check);
+    }
+    if reset_layout {
+        app.reset_window_and_column_layout();
     }
     if do_manual_update_check {
         app.trigger_manual_update_check();

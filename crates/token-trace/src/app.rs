@@ -1,6 +1,9 @@
-use cpui::{App, AppControl, Key, Shortcut, Ui};
+use std::time::Instant;
+
+use cpui::{App, AppControl, Key, Shortcut, Ui, Window};
 use token_trace_engine::{EngineHandle, ResolvedTheme};
 
+use crate::components::{COMMAND_PALETTE_DIALOG_ID, render_command_palette};
 use crate::detail_sheet::render_request_detail_sheet;
 use crate::empty_states::render_empty_or_loading_if_needed;
 use crate::overview::render_overview;
@@ -13,6 +16,13 @@ use crate::topbar::{render_filter_bar, render_title_bar};
 use crate::update_dialog::render_update_dialog;
 
 impl App for TokenTraceApp {
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == Window::MAIN && self.live_engine_enabled {
+            self.flush_pending_window_geometry();
+        }
+        true
+    }
+
     fn update(&mut self, app: &mut AppControl<'_>) {
         // Guarantee clean process termination when the main window closes.
         if app.windows().is_empty() {
@@ -80,7 +90,59 @@ impl App for TokenTraceApp {
             ui.close_dialog(key);
         }
 
-        // Global shortcuts: Ctrl+R or F5 refreshes incremental scan
+        // Live desktop window geometry: first-frame monitor work-area clamp + debounced persistence.
+        if self.live_engine_enabled && ui.window() == Window::MAIN {
+            if self.pending_window_reset {
+                self.pending_window_reset = false;
+                let area = ui.window_monitor().map(|m| (m.work_area.w, m.work_area.h));
+                let (target_w, target_h) = self.settings.resolved_window_size(area);
+                if ui.window_maximized() {
+                    ui.set_window_maximized(false);
+                }
+                ui.set_window_size(target_w, target_h);
+                self.last_persisted_window_geom = (target_w, target_h, false);
+                self.pending_window_geom = None;
+                self.pending_window_geom_since = None;
+            }
+            let (win_w, win_h) = ui.window_size();
+            let maximized = ui.window_maximized();
+            if !self.initial_work_area_clamped {
+                self.initial_work_area_clamped = true;
+                if let Some(monitor) = ui.window_monitor() {
+                    let area = (monitor.work_area.w, monitor.work_area.h);
+                    if let Some((clamped_w, clamped_h)) =
+                        self.compute_initial_work_area_clamp((win_w, win_h), maximized, area)
+                    {
+                        ui.set_window_size(clamped_w, clamped_h);
+                    }
+                }
+            }
+            if let Some(remaining) =
+                self.observe_window_geometry(win_w, win_h, maximized, Instant::now())
+            {
+                ui.request_repaint_after(remaining);
+            }
+        }
+
+        // Global shortcuts: Ctrl+R or F5 refreshes incremental scan;
+        // ⌘K/Ctrl+K toggles Command Palette; ⌘B/Ctrl+B toggles sidebar; ⌘1/⌘2 switches tabs.
+        if ui.shortcut_pressed(Shortcut::command('k')) {
+            if ui.is_dialog_open(COMMAND_PALETTE_DIALOG_ID) {
+                ui.close_dialog(COMMAND_PALETTE_DIALOG_ID);
+                self.command_palette.reset();
+            } else {
+                self.command_palette.reset();
+                ui.open_dialog(COMMAND_PALETTE_DIALOG_ID);
+            }
+        }
+        if ui.shortcut_pressed(Shortcut::command('b')) {
+            self.toggle_sidebar_collapsed();
+        }
+        if ui.shortcut_pressed(Shortcut::command('1')) {
+            self.set_active_tab(ActiveTab::Overview);
+        } else if ui.shortcut_pressed(Shortcut::command('2')) {
+            self.set_active_tab(ActiveTab::Requests);
+        }
         if ui.shortcut_pressed(Shortcut::command('r')) || ui.key_pressed(Key::F5) {
             self.trigger_refresh();
         }
@@ -146,11 +208,27 @@ impl App for TokenTraceApp {
                 });
             });
 
-        // Right-side Slide-Over Sheets (Request Detail Inspector, 25-Harness Catalog, Settings)
-        // and user-confirmed Software Update Dialog
+        // Right-side Slide-Over Sheets (Request Detail Inspector, 25-Harness Catalog, Settings),
+        // user-confirmed Software Update Dialog, and Global Command Palette (⌘K / Ctrl+K).
         render_request_detail_sheet(ui, self, &palette);
         render_harness_catalog_sheet(ui, self, &palette);
         render_settings_sheet(ui, self, &palette);
         render_update_dialog(ui, self, &palette);
+        render_command_palette(ui, self, &palette);
+
+        // Plain `1` / `2` tab shortcuts: strictly disabled whenever any modal is open or any
+        // text input / combobox has claimed editing keys in this or the previous frame.
+        let any_modal_open = ui.is_dialog_open(COMMAND_PALETTE_DIALOG_ID)
+            || ui.is_dialog_open("request-detail")
+            || ui.is_dialog_open("settings")
+            || ui.is_dialog_open("harness-catalog")
+            || ui.is_dialog_open("auto-update");
+        if !any_modal_open {
+            if ui.shortcut_pressed(Shortcut::new('1')) {
+                self.set_active_tab(ActiveTab::Overview);
+            } else if ui.shortcut_pressed(Shortcut::new('2')) {
+                self.set_active_tab(ActiveTab::Requests);
+            }
+        }
     }
 }

@@ -1,11 +1,57 @@
 use chrono::Local;
-use cpui::{FileDialog, IconName, Key, Rect, Shortcut, Sizing, Tone, Ui};
-use token_trace_core::{ScopeFilter, TimeRangePreset, UnitMode};
+use cpui::accesskit::Role;
+use cpui::{CursorIcon, FileDialog, IconName, Key, Response, Shortcut, Sizing, Tone, Ui, Widget};
+use token_trace_core::{ScopeFilter, TimeRangePreset, UnitMode, format_compact_count};
 use token_trace_engine::ThemeMode;
 
+use crate::components::{COMMAND_PALETTE_DIALOG_ID, ShortcutPillExt, StatusCapsuleExt, TokenUiExt};
 use crate::icon::brand_icon_bitmap;
 use crate::state::{ActiveTab, TokenTraceApp};
 use crate::theme::TokenPalette;
+
+/// Minimum usable width to keep the wide Command Palette trigger & full export labels.
+const TITLEBAR_COMPACT_W: f32 = 1180.0;
+/// Below this usable width, hide the live watch pill strictly while an update capsule is visible.
+const TITLEBAR_HIDE_WATCH_FOR_UPDATE_W: f32 = 1060.0;
+/// Below this usable width (e.g. narrow window + OS caption insets), degrade tools to icon-only.
+const TITLEBAR_ICON_TOOLS_W: f32 = 960.0;
+
+/// Filter bar breakpoints driven by `ui.available_width()`.
+const FILTER_WIDE_W: f32 = 1040.0;
+const FILTER_MEDIUM_W: f32 = 860.0;
+
+struct CommandTriggerWidget {
+    palette: TokenPalette,
+}
+
+impl Widget for CommandTriggerWidget {
+    fn show(self, ui: &mut Ui<'_>) -> Response {
+        let p = &self.palette;
+        let hover_bg = p.surface_hover;
+        let hover_border = p.border_strong;
+        let (_, resp) = ui
+            .row()
+            .px(8)
+            .py(3)
+            .gap(6)
+            .bg(p.surface_sunken)
+            .border(1, p.border)
+            .rounded(6)
+            .items_center()
+            .hover(|s| s.bg(hover_bg).border(1, hover_border))
+            .children_with_response(|ui| {
+                ui.icon(IconName::Search)
+                    .size(12.5)
+                    .text_color(p.text_muted);
+                ui.text("命令").text_size(11.5).text_color(p.text_secondary);
+                ui.shortcut_pill(Shortcut::command('k'), p).compact(true);
+            });
+        if resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        resp
+    }
+}
 
 /// Formats the hover tooltip text for the titlebar live watcher status pill.
 pub fn format_watch_status_tooltip(app: &TokenTraceApp) -> String {
@@ -47,11 +93,12 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
     let pad_right = insets.right.max(12.0);
     let (win_w, _) = ui.window_size();
     let usable_w = (win_w - pad_left - pad_right).max(0.0);
-    let compact = usable_w < 1180.0;
-    let very_narrow = usable_w < 940.0;
+    let compact = usable_w < TITLEBAR_COMPACT_W;
+    let icon_only_tools = usable_w < TITLEBAR_ICON_TOOLS_W;
 
     let mut active_tab = app.active_tab;
     let mut unit_mode = app.settings.unit_mode;
+    let mut do_open_command_palette = false;
     let mut do_refresh = false;
     let mut do_export_csv = false;
     let mut do_export_json = false;
@@ -61,6 +108,7 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
 
     let available_update = app.available_update_release().cloned();
     let is_updating_now = app.update_state.is_downloading_or_applying();
+    let hide_watch_pill = available_update.is_some() && usable_w < TITLEBAR_HIDE_WATCH_FOR_UPDATE_W;
 
     let is_refreshing = app.is_refreshing();
     let watching = app.watch_status.watching;
@@ -101,7 +149,7 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
         .pr(pad_right)
         .py(6)
         .gap(row_gap)
-        .bg(palette.sidebar_bg)
+        .bg(palette.header_bg)
         .border(1, palette.border_subtle)
         .items_center()
         .drag_window()
@@ -125,6 +173,30 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
                 (ActiveTab::Requests, "请求追踪"),
             ];
             ui.tabs(&mut active_tab, &tabs);
+
+            // Global Command Palette Trigger (`⌘K` / `Ctrl+K`)
+            if compact {
+                if ui
+                    .button("命令面板")
+                    .outline()
+                    .small()
+                    .icon(IconName::Search)
+                    .icon_only()
+                    .tooltip("打开全局命令面板 (⌘K / Ctrl+K)")
+                    .aria_label("命令面板")
+                    .clicked()
+                {
+                    do_open_command_palette = true;
+                }
+            } else if ui
+                .add(CommandTriggerWidget { palette: *palette })
+                .aria_role(Role::Button)
+                .aria_label("命令面板")
+                .tooltip("打开全局命令面板 (⌘K / Ctrl+K)")
+                .clicked()
+            {
+                do_open_command_palette = true;
+            }
 
             // Draggable spacer
             ui.spacer();
@@ -151,8 +223,9 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
                 }
             }
 
-            // Live Watcher Status Pill (omitted only when OS caption insets leave < 940px alongside update capsule)
-            if !(very_narrow && available_update.is_some()) {
+            // Live Watcher Status Pill (steady green during background updates; omitted only when
+            // narrow width < 1060px coincides with an active update notification capsule)
+            if !hide_watch_pill {
                 let pill_color = if is_refreshing {
                     palette.warning
                 } else if watching {
@@ -160,65 +233,61 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
                 } else {
                     palette.text_muted
                 };
-                let (_, status_resp) = ui
-                    .row()
-                    .px(if compact { 7 } else { 9 })
-                    .py(4)
-                    .gap(if compact { 5 } else { 6 })
-                    .bg(pill_color.alpha(0.12))
-                    .border(1, pill_color.alpha(0.32))
-                    .rounded_full()
-                    .items_center()
-                    .children_with_response(|ui| {
-                        ui.canvas(7, 7).pointer_events_none().paint(|p| {
-                            let (w, h) = p.size();
-                            if w <= 1.0 || h <= 1.0 {
-                                return;
-                            }
-                            p.rounded(Rect::new(0.0, 0.0, w, h), 3.5, pill_color);
-                        });
-                        ui.text(&watch_label)
-                            .text_size(11.5)
-                            .font_medium()
-                            .text_color(pill_color)
-                            .tabular_nums(true);
-                    });
-                ui.tooltip(&status_resp, watch_tooltip);
+                ui.status_capsule(&watch_label, pill_color)
+                    .with_dot()
+                    .compact(compact)
+                    .tooltip(watch_tooltip);
             }
 
             // Manual Refresh button
-            if ui
+            let refresh_btn = ui
                 .button("刷新")
                 .outline()
                 .small()
                 .icon(IconName::Refresh)
                 .tooltip("立即执行增量刷新 (Ctrl+R / F5)")
-                .clicked()
-            {
+                .aria_label("刷新");
+            let refresh_clicked = if icon_only_tools {
+                refresh_btn.icon_only().clicked()
+            } else {
+                refresh_btn.clicked()
+            };
+            if refresh_clicked {
                 do_refresh = true;
             }
 
             // Export CSV & JSON buttons
-            if ui
+            let csv_btn = ui
                 .button(csv_label)
                 .outline()
                 .small()
                 .icon(IconName::Download)
                 .disabled(!has_rows)
                 .tooltip("导出当前筛选与排序后的请求记录为 UTF-8 CSV")
-                .clicked()
-            {
+                .aria_label("导出 CSV");
+            let csv_clicked = if icon_only_tools {
+                csv_btn.icon_only().clicked()
+            } else {
+                csv_btn.clicked()
+            };
+            if csv_clicked {
                 do_export_csv = true;
             }
-            if ui
+
+            let json_btn = ui
                 .button(json_label)
                 .outline()
                 .small()
                 .icon(IconName::FileJson)
                 .disabled(!has_rows)
                 .tooltip("导出当前筛选与排序后的请求记录为 JSON")
-                .clicked()
-            {
+                .aria_label("导出 JSON");
+            let json_clicked = if icon_only_tools {
+                json_btn.icon_only().clicked()
+            } else {
+                json_btn.clicked()
+            };
+            if json_clicked {
                 do_export_json = true;
             }
 
@@ -277,6 +346,10 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
     if unit_mode != app.settings.unit_mode {
         app.set_unit_mode(unit_mode);
     }
+    if do_open_command_palette {
+        app.command_palette.reset();
+        ui.open_dialog(COMMAND_PALETTE_DIALOG_ID);
+    }
     if do_refresh {
         app.trigger_refresh();
     }
@@ -333,7 +406,7 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
         project_options.push((p.clone(), p.clone()));
     }
 
-    let scope_options: [(ScopeFilter, &str); 7] = [
+    let scope_options: [(ScopeFilter, &str); 8] = [
         (ScopeFilter::All, "全部范围"),
         (ScopeFilter::Primary, "主会话"),
         (ScopeFilter::Subagent, "子代理"),
@@ -341,11 +414,16 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
         (ScopeFilter::ErrorOrRetry, "错误/重试"),
         (ScopeFilter::CacheAnomaly, "缓存异常"),
         (ScopeFilter::RoutingChange, "路由异动"),
+        (ScopeFilter::BufferedTail, "尾部刷出"),
     ];
 
     let prev_search = app.filter.search_query.clone();
     let focus_search_shortcut = ui.shortcut_pressed(Shortcut::command('f'));
     let mut filter_changed = false;
+    let matched_count_label = format_compact_count(
+        app.view.filtered_indices.len() as u64,
+        app.settings.unit_mode,
+    );
 
     ui.column()
         .w_fill()
@@ -355,85 +433,180 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
         .bg(palette.surface)
         .border(1, palette.border_subtle)
         .children(|ui| {
-            // Primary Controls Row
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                // Time range segmented presets
-                let time_changed = ui
-                    .segmented(&mut time_range)
-                    .small()
-                    .aria_label("时间范围")
-                    .children(|g| {
-                        for preset in TimeRangePreset::ALL {
-                            g.item(preset, preset.label_zh());
+            let avail_w = ui.available_width();
+
+            if avail_w >= FILTER_MEDIUM_W {
+                // Tier 1 (wide >= 1040px) & Tier 2 (medium compact 860..1040px) single-row layout
+                let wide = avail_w >= FILTER_WIDE_W;
+                let row_gap = if wide { 8 } else { 6 };
+                let scope_w = if wide { 120 } else { 106 };
+                let model_w = if wide { 196 } else { 148 };
+                let project_w = if wide { 180 } else { 138 };
+
+                ui.row()
+                    .w_fill()
+                    .gap(row_gap)
+                    .items_center()
+                    .children(|ui| {
+                        // Time range segmented presets
+                        let time_changed = ui
+                            .segmented(&mut time_range)
+                            .small()
+                            .aria_label("时间范围")
+                            .children(|g| {
+                                for preset in TimeRangePreset::ALL {
+                                    g.item(preset, preset.label_zh());
+                                }
+                            });
+                        if time_changed {
+                            app.filter.time_range = time_range;
+                            app.filter.time_slice = None;
+                            filter_changed = true;
+                        }
+
+                        // Scope dropdown
+                        if ui
+                            .select(&mut scope, &scope_options)
+                            .small()
+                            .w(scope_w)
+                            .changed()
+                        {
+                            app.filter.scope = scope;
+                            filter_changed = true;
+                        }
+
+                        // Model combobox
+                        if ui
+                            .combobox(&mut selected_model, &model_options)
+                            .placeholder("筛选模型...")
+                            .small()
+                            .w(model_w)
+                            .changed()
+                        {
+                            app.filter.model =
+                                (!selected_model.is_empty()).then_some(selected_model.clone());
+                            app.filter.response_model = None;
+                            filter_changed = true;
+                        }
+
+                        // Project / Workspace combobox
+                        if ui
+                            .combobox(&mut selected_project, &project_options)
+                            .placeholder("筛选项目...")
+                            .small()
+                            .w(project_w)
+                            .changed()
+                        {
+                            app.filter.project =
+                                (!selected_project.is_empty()).then_some(selected_project.clone());
+                            filter_changed = true;
+                        }
+
+                        // Keyword search input
+                        let search_resp = ui
+                            .text_input(&mut app.filter.search_query)
+                            .placeholder("搜索会话、模型、分支、错误... (Ctrl+F)")
+                            .icon(IconName::Search)
+                            .clearable()
+                            .small()
+                            .w(Sizing::FILL)
+                            .response();
+
+                        if focus_search_shortcut {
+                            ui.focus(&search_resp);
+                        }
+                        if search_resp.focused()
+                            && ui.key_pressed(Key::Escape)
+                            && !app.filter.search_query.is_empty()
+                        {
+                            app.filter.search_query.clear();
+                        }
+                        if app.filter.search_query != prev_search {
+                            filter_changed = true;
                         }
                     });
-                if time_changed {
-                    app.filter.time_range = time_range;
-                    app.filter.time_slice = None;
-                    filter_changed = true;
-                }
+            } else {
+                // Tier 3 (narrow < 860px, e.g. 1024x680 with expanded sidebar):
+                // clean 2-row layout keeping the keyword search input wide (>= 140px).
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    let time_changed = ui
+                        .segmented(&mut time_range)
+                        .small()
+                        .aria_label("时间范围")
+                        .children(|g| {
+                            for preset in TimeRangePreset::ALL {
+                                g.item(preset, preset.label_zh());
+                            }
+                        });
+                    if time_changed {
+                        app.filter.time_range = time_range;
+                        app.filter.time_slice = None;
+                        filter_changed = true;
+                    }
 
-                // Scope dropdown
-                if ui
-                    .select(&mut scope, &scope_options)
-                    .small()
-                    .w(118)
-                    .changed()
-                {
-                    app.filter.scope = scope;
-                    filter_changed = true;
-                }
+                    if ui
+                        .select(&mut scope, &scope_options)
+                        .small()
+                        .w(112)
+                        .changed()
+                    {
+                        app.filter.scope = scope;
+                        filter_changed = true;
+                    }
 
-                // Model combobox
-                if ui
-                    .combobox(&mut selected_model, &model_options)
-                    .placeholder("筛选模型...")
-                    .small()
-                    .w(188)
-                    .changed()
-                {
-                    app.filter.model =
-                        (!selected_model.is_empty()).then_some(selected_model.clone());
-                    app.filter.response_model = None;
-                    filter_changed = true;
-                }
+                    ui.spacer();
+                    ui.metric_pill("匹配", &matched_count_label, palette);
+                });
 
-                // Project / Workspace combobox
-                if ui
-                    .combobox(&mut selected_project, &project_options)
-                    .placeholder("筛选项目...")
-                    .small()
-                    .w(176)
-                    .changed()
-                {
-                    app.filter.project =
-                        (!selected_project.is_empty()).then_some(selected_project.clone());
-                    filter_changed = true;
-                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui
+                        .combobox(&mut selected_model, &model_options)
+                        .placeholder("筛选模型...")
+                        .small()
+                        .w(172)
+                        .changed()
+                    {
+                        app.filter.model =
+                            (!selected_model.is_empty()).then_some(selected_model.clone());
+                        app.filter.response_model = None;
+                        filter_changed = true;
+                    }
 
-                // Keyword search input
-                let search_resp = ui
-                    .text_input(&mut app.filter.search_query)
-                    .placeholder("搜索会话、模型、分支、错误... (Ctrl+F)")
-                    .icon(IconName::Search)
-                    .clearable()
-                    .small()
-                    .w(Sizing::FILL)
-                    .response();
+                    if ui
+                        .combobox(&mut selected_project, &project_options)
+                        .placeholder("筛选项目...")
+                        .small()
+                        .w(164)
+                        .changed()
+                    {
+                        app.filter.project =
+                            (!selected_project.is_empty()).then_some(selected_project.clone());
+                        filter_changed = true;
+                    }
 
-                if focus_search_shortcut {
-                    ui.focus(&search_resp);
-                }
-                if search_resp.focused()
-                    && ui.key_pressed(Key::Escape)
-                    && !app.filter.search_query.is_empty()
-                {
-                    app.filter.search_query.clear();
-                }
-                if app.filter.search_query != prev_search {
-                    filter_changed = true;
-                }
-            });
+                    let search_resp = ui
+                        .text_input(&mut app.filter.search_query)
+                        .placeholder("搜索会话、模型、分支、错误... (Ctrl+F)")
+                        .icon(IconName::Search)
+                        .clearable()
+                        .small()
+                        .w(Sizing::FILL)
+                        .response();
+
+                    if focus_search_shortcut {
+                        ui.focus(&search_resp);
+                    }
+                    if search_resp.focused()
+                        && ui.key_pressed(Key::Escape)
+                        && !app.filter.search_query.is_empty()
+                    {
+                        app.filter.search_query.clear();
+                    }
+                    if app.filter.search_query != prev_search {
+                        filter_changed = true;
+                    }
+                });
+            }
 
             // Cross-Filter Chips Row (only shown when non-default filters are active)
             if app.filter.has_non_time_filters() {

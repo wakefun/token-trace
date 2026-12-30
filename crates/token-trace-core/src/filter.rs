@@ -92,10 +92,11 @@ pub enum ScopeFilter {
     ErrorOrRetry,
     CacheAnomaly,
     RoutingChange,
+    BufferedTail,
 }
 
 impl ScopeFilter {
-    pub const ALL: [ScopeFilter; 7] = [
+    pub const ALL: [ScopeFilter; 8] = [
         ScopeFilter::All,
         ScopeFilter::Primary,
         ScopeFilter::Subagent,
@@ -103,6 +104,7 @@ impl ScopeFilter {
         ScopeFilter::ErrorOrRetry,
         ScopeFilter::CacheAnomaly,
         ScopeFilter::RoutingChange,
+        ScopeFilter::BufferedTail,
     ];
 
     pub fn label_zh(self) -> &'static str {
@@ -114,6 +116,7 @@ impl ScopeFilter {
             ScopeFilter::ErrorOrRetry => "错误/重试",
             ScopeFilter::CacheAnomaly => "缓存异常",
             ScopeFilter::RoutingChange => "路由异动",
+            ScopeFilter::BufferedTail => "尾部刷出",
         }
     }
 
@@ -126,6 +129,7 @@ impl ScopeFilter {
             ScopeFilter::ErrorOrRetry => req.has_error_or_retry(),
             ScopeFilter::CacheAnomaly => req.cache_anomaly.is_some(),
             ScopeFilter::RoutingChange => req.has_routing_change(),
+            ScopeFilter::BufferedTail => req.speed.buffered_tail,
         }
     }
 }

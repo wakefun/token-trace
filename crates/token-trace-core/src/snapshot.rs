@@ -383,11 +383,61 @@ pub enum HealthSliceStatus {
     Error,
 }
 
+/// Detailed telemetry for one of the 32 equal time slices in the Model Health Timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelHealthSlice {
+    pub status: HealthSliceStatus,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub total_requests: u32,
+    pub success_count: u32,
+    pub error_count: u32,
+    pub retry_count: u32,
+}
+
+impl ModelHealthSlice {
+    /// Returns the slice success rate in `[0.0, 1.0]`, or `None` when the slice has no requests.
+    pub fn success_rate(&self) -> Option<f64> {
+        if self.total_requests == 0 {
+            None
+        } else {
+            Some(self.success_count as f64 / self.total_requests as f64)
+        }
+    }
+}
+
+/// Computes the half-open `[start_ms, end_ms)` time window for slice `index` of `count` equal
+/// partitions across `[span_start_ms, span_end_ms)`. Matches `bucket_index` exactly.
+pub fn slice_time_bounds(
+    span_start_ms: i64,
+    span_end_ms: i64,
+    index: usize,
+    count: usize,
+) -> (i64, i64) {
+    let safe_end = span_end_ms.max(span_start_ms.saturating_add(1));
+    if count <= 1 {
+        return (span_start_ms, safe_end);
+    }
+    let span = i128::from(safe_end) - i128::from(span_start_ms);
+    let idx = index.min(count - 1) as i128;
+    let n = count as i128;
+    let s = i128::from(span_start_ms) + (span * idx + n - 1) / n;
+    let e = if index + 1 >= count {
+        i128::from(safe_end)
+    } else {
+        i128::from(span_start_ms) + (span * (idx + 1) + n - 1) / n
+    };
+    let start = s as i64;
+    let end = (e as i64).max(start);
+    (start, end)
+}
+
 /// One model row in the 32-slice Model Health Timeline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelHealthRow {
     pub model: String,
     pub slices: [HealthSliceStatus; 32],
+    pub slice_details: [ModelHealthSlice; 32],
     pub total_requests: usize,
     pub success_count: usize,
     pub error_count: usize,
@@ -446,10 +496,13 @@ pub struct ModelBreakdownRow {
 /// Complete Overview (`数据概览`) dashboard aggregates for the active `FilterState`.
 #[derive(Debug, Clone, Default)]
 pub struct OverviewAggregates {
+    pub span_start_ms: i64,
+    pub span_end_ms: i64,
     pub total_requests: usize,
     pub success_count: usize,
     pub error_count: usize,
     pub retry_request_count: usize,
+    pub error_or_retry_count: usize,
     pub total_retries: u64,
     pub total_tokens: u64,
     pub total_input_tokens: u64,
@@ -462,6 +515,7 @@ pub struct OverviewAggregates {
     pub aggregate_cache_hit_rate: Option<f64>,
     pub cache_anomaly_count: usize,
     pub routing_change_count: usize,
+    pub buffered_tail_count: usize,
     pub throughput: ThroughputSummary,
     pub ttft: TtftSummary,
     pub estimated_cost_usd: Option<f64>,
@@ -587,6 +641,9 @@ fn compute_overview_aggregates<Tz: TimeZone>(
             ov.retry_request_count += 1;
             ov.total_retries += r.raw.retries as u64;
         }
+        if r.has_error_or_retry() {
+            ov.error_or_retry_count += 1;
+        }
         let t = &r.raw.tokens;
         ov.uncached_input_tokens += t.uncached_input;
         ov.cache_read_tokens += t.cache_read;
@@ -602,6 +659,9 @@ fn compute_overview_aggregates<Tz: TimeZone>(
         }
         if r.has_routing_change() {
             ov.routing_change_count += 1;
+        }
+        if r.speed.buffered_tail {
+            ov.buffered_tail_count += 1;
         }
         if r.raw.scope == RequestScope::Subagent {
             ov.subagent_requests += 1;
@@ -650,6 +710,8 @@ fn compute_overview_aggregates<Tz: TimeZone>(
 
     // Determine effective time bounds for 32-bucket sparklines, health timeline, and 28-bucket project strips
     let (span_start, span_end) = effective_time_bounds(filter, now, min_ts, max_ts);
+    ov.span_start_ms = span_start;
+    ov.span_end_ms = span_end;
 
     ov.kpi_sparklines = build_kpi_sparklines(records, span_start, span_end);
     ov.trend_buckets = build_trend_buckets(records, filter, now, span_start, span_end);
@@ -696,7 +758,7 @@ fn effective_time_bounds<Tz: TimeZone>(
                 local_day_start_ms(&tz, today),
             )
         }
-        TimeRangePreset::Last24h => (now_ms - 86_400_000, now_ms),
+        TimeRangePreset::Last24h => (now_ms - 86_400_000, now_ms.saturating_add(1)),
         TimeRangePreset::Last7d => (
             local_day_start_ms(&tz, today - Duration::days(6)),
             local_day_start_ms(&tz, today + Duration::days(1)),
@@ -707,7 +769,7 @@ fn effective_time_bounds<Tz: TimeZone>(
         ),
         TimeRangePreset::All => {
             if min_ts <= max_ts {
-                (min_ts, max_ts.max(min_ts + 1))
+                (min_ts, max_ts.saturating_add(1))
             } else {
                 (
                     local_day_start_ms(&tz, today - Duration::days(6)),
@@ -722,9 +784,9 @@ fn bucket_index(ts_ms: i64, start_ms: i64, end_ms: i64, count: usize) -> usize {
     if count <= 1 || end_ms <= start_ms {
         return 0;
     }
-    let rel = (ts_ms - start_ms).clamp(0, end_ms - start_ms) as f64;
-    let span = (end_ms - start_ms) as f64;
-    let idx = ((rel / span) * count as f64).floor() as usize;
+    let span = i128::from(end_ms) - i128::from(start_ms);
+    let rel = (i128::from(ts_ms) - i128::from(start_ms)).clamp(0, span - 1);
+    let idx = ((rel * count as i128) / span) as usize;
     idx.min(count - 1)
 }
 
@@ -986,41 +1048,70 @@ fn build_model_health(
     ranked
         .into_iter()
         .map(|(model, reqs)| {
-            let mut slice_ok = [0usize; 32];
-            let mut slice_err = [0usize; 32];
-            let mut slice_retry = [0usize; 32];
+            let mut slice_total = [0u32; 32];
+            let mut slice_ok = [0u32; 32];
+            let mut slice_err = [0u32; 32];
+            let mut slice_retry = [0u32; 32];
+            let mut slice_degraded = [0u32; 32];
             let mut success_count = 0usize;
             let mut error_count = 0usize;
 
             for r in &reqs {
                 let idx = bucket_index(r.raw.timestamp_ms, start_ms, end_ms, 32);
+                slice_total[idx] = slice_total[idx].saturating_add(1);
+                if r.raw.retries > 0 {
+                    slice_retry[idx] = slice_retry[idx].saturating_add(1);
+                }
                 match r.raw.status {
                     RequestStatus::Success => {
                         success_count += 1;
-                        slice_ok[idx] += 1;
+                        slice_ok[idx] = slice_ok[idx].saturating_add(1);
                         if r.raw.retries > 0 {
-                            slice_retry[idx] += 1;
+                            slice_degraded[idx] = slice_degraded[idx].saturating_add(1);
                         }
                     }
                     RequestStatus::Error => {
                         error_count += 1;
-                        slice_err[idx] += 1;
+                        slice_err[idx] = slice_err[idx].saturating_add(1);
                     }
                     RequestStatus::Canceled => {
-                        slice_retry[idx] += 1;
+                        slice_degraded[idx] = slice_degraded[idx].saturating_add(1);
                     }
                 }
             }
 
             let mut slices = [HealthSliceStatus::Idle; 32];
+            let mut slice_details = [ModelHealthSlice {
+                status: HealthSliceStatus::Idle,
+                start_ms,
+                end_ms,
+                total_requests: 0,
+                success_count: 0,
+                error_count: 0,
+                retry_count: 0,
+            }; 32];
+
             for i in 0..32 {
-                if slice_err[i] > 0 {
-                    slices[i] = HealthSliceStatus::Error;
-                } else if slice_retry[i] > 0 {
-                    slices[i] = HealthSliceStatus::Degraded;
+                let status = if slice_err[i] > 0 {
+                    HealthSliceStatus::Error
+                } else if slice_degraded[i] > 0 {
+                    HealthSliceStatus::Degraded
                 } else if slice_ok[i] > 0 {
-                    slices[i] = HealthSliceStatus::Healthy;
-                }
+                    HealthSliceStatus::Healthy
+                } else {
+                    HealthSliceStatus::Idle
+                };
+                slices[i] = status;
+                let (s_ms, e_ms) = slice_time_bounds(start_ms, end_ms, i, 32);
+                slice_details[i] = ModelHealthSlice {
+                    status,
+                    start_ms: s_ms,
+                    end_ms: e_ms,
+                    total_requests: slice_total[i],
+                    success_count: slice_ok[i],
+                    error_count: slice_err[i],
+                    retry_count: slice_retry[i],
+                };
             }
 
             let total_requests = reqs.len();
@@ -1033,6 +1124,7 @@ fn build_model_health(
             ModelHealthRow {
                 model: model.to_string(),
                 slices,
+                slice_details,
                 total_requests,
                 success_count,
                 error_count,
@@ -1494,5 +1586,192 @@ mod tests {
             snap.requests[2].routing_status,
             crate::model::RoutingStatus::Variant
         );
+    }
+
+    #[test]
+    fn buffered_tail_scope_dedup_anomaly_counts_and_health_slice_details_align() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = tz.with_ymd_and_hms(2026, 6, 15, 18, 0, 0).unwrap();
+        let day_start = local_day_start_ms(&tz, now.date_naive());
+        let day_end = local_day_start_ms(&tz, now.date_naive() + Duration::days(1));
+
+        // 1. Healthy normal request in early slice
+        let r_ok = sample_raw(
+            "r-ok",
+            "conv-1",
+            day_start + 3_600_000, // 01:00
+            "Gemini Neon (XHigh)",
+            Some("gemini-4-neon-control"),
+            1_000,
+            8_000,
+            600,
+            200,
+        );
+
+        // 2. Request that is BOTH Error AND retries=2 in the exact same slice as r_ok
+        //    -> error_or_retry_count must count it ONCE (deduplicated)
+        let mut r_err_retry = sample_raw(
+            "r-err-retry",
+            "conv-1",
+            day_start + 3_660_000, // 01:01 (same slice as 01:00)
+            "Gemini Neon (XHigh)",
+            Some("gemini-4-neon-control"),
+            1_200,
+            6_000,
+            400,
+            100,
+        );
+        r_err_retry.status = RequestStatus::Error;
+        r_err_retry.retries = 2;
+        r_err_retry.error = Some("503 Service Unavailable".to_string());
+
+        // 3. Successful retried request in mid-day slice -> Degraded slice with 100% success rate
+        let mut r_retry_ok = sample_raw(
+            "r-retry-ok",
+            "conv-1",
+            day_start + 12 * 3_600_000, // 12:00
+            "Gemini Neon (XHigh)",
+            Some("gemini-4-neon-control"),
+            1_500,
+            7_000,
+            500,
+            150,
+        );
+        r_retry_ok.retries = 1;
+
+        // 4. Buffered-tail flush request (streaming_ms=200ms < 1500ms & < 6% of 10s, output=1000 >= 500)
+        let mut r_tail = sample_raw(
+            "r-tail",
+            "conv-1",
+            day_start + 16 * 3_600_000, // 16:00
+            "Gemini Neon (XHigh)",
+            Some("gemini-4-neon-control"),
+            1_000,
+            9_000,
+            1_000,
+            400,
+        );
+        r_tail.timing = TimingMetrics {
+            ttft_ms: Some(9_800),
+            streaming_ms: Some(200),
+            total_duration_ms: Some(10_000),
+        };
+
+        let mut detected = HashSet::new();
+        detected.insert(HarnessId::GoogleAntigravity);
+        let snap = build_snapshot_with_tz(
+            vec![r_ok, r_err_retry, r_retry_ok, r_tail],
+            HashMap::new(),
+            &detected,
+            ScanStats::default(),
+            vec![],
+            &tz,
+        );
+
+        assert!(ScopeFilter::ALL.contains(&ScopeFilter::BufferedTail));
+        assert_eq!(ScopeFilter::BufferedTail.label_zh(), "尾部刷出");
+
+        // Evaluate Today overview
+        let all_filter = FilterState {
+            time_range: TimeRangePreset::Today,
+            scope: ScopeFilter::All,
+            ..Default::default()
+        };
+        let sort = SortState::default();
+        let all_slice = evaluate_view_slice_with_tz(&snap, &all_filter, &sort, &now);
+        let ov = &all_slice.overview;
+
+        assert_eq!(ov.span_start_ms, day_start);
+        assert_eq!(ov.span_end_ms, day_end);
+        assert_eq!(ov.total_requests, 4);
+        assert_eq!(ov.error_count, 1);
+        assert_eq!(ov.retry_request_count, 2);
+        // Deduplicated error_or_retry_count = 2 (r-err-retry + r-retry-ok), NOT 1 + 2 = 3!
+        assert_eq!(ov.error_or_retry_count, 2);
+        assert_eq!(ov.buffered_tail_count, 1);
+
+        // Verify alignment with ScopeFilter::ErrorOrRetry and ScopeFilter::BufferedTail
+        let err_slice = evaluate_view_slice_with_tz(
+            &snap,
+            &FilterState {
+                time_range: TimeRangePreset::Today,
+                scope: ScopeFilter::ErrorOrRetry,
+                ..Default::default()
+            },
+            &sort,
+            &now,
+        );
+        assert_eq!(err_slice.filtered_indices.len(), ov.error_or_retry_count);
+
+        let tail_slice = evaluate_view_slice_with_tz(
+            &snap,
+            &FilterState {
+                time_range: TimeRangePreset::Today,
+                scope: ScopeFilter::BufferedTail,
+                ..Default::default()
+            },
+            &sort,
+            &now,
+        );
+        assert_eq!(tail_slice.filtered_indices.len(), ov.buffered_tail_count);
+        assert_eq!(
+            snap.requests[tail_slice.filtered_indices[0] as usize].event_id(),
+            "r-tail"
+        );
+
+        // Verify 32-slice ModelHealthRow::slice_details contiguity, counts, rates, and TimeSliceFilter bijection
+        assert_eq!(ov.model_health.len(), 1);
+        let health = &ov.model_health[0];
+        assert_eq!(health.slice_details[0].start_ms, day_start);
+        assert_eq!(health.slice_details[31].end_ms, day_end);
+        for i in 0..32 {
+            let d = health.slice_details[i];
+            assert_eq!(d.status, health.slices[i]);
+            assert!(d.start_ms <= d.end_ms);
+            if i + 1 < 32 {
+                assert_eq!(d.end_ms, health.slice_details[i + 1].start_ms);
+            }
+            if d.total_requests == 0 {
+                assert_eq!(d.success_rate(), None);
+            } else {
+                // Applying TimeSliceFilter with [d.start_ms, d.end_ms) must match exact slice requests
+                let drilled = evaluate_view_slice_with_tz(
+                    &snap,
+                    &FilterState {
+                        time_range: TimeRangePreset::Today,
+                        model: Some(health.model.clone()),
+                        time_slice: Some(crate::filter::TimeSliceFilter {
+                            start_ms: d.start_ms,
+                            end_ms: d.end_ms,
+                            label: format!("slice-{i}"),
+                        }),
+                        ..Default::default()
+                    },
+                    &sort,
+                    &now,
+                );
+                assert_eq!(drilled.filtered_indices.len() as u32, d.total_requests);
+            }
+        }
+
+        // Slice at 01:00 has r_ok (Success) + r_err_retry (Error, retries=2) => 50% success rate, Error status
+        let err_idx = bucket_index(day_start + 3_600_000, day_start, day_end, 32);
+        let err_detail = health.slice_details[err_idx];
+        assert_eq!(err_detail.status, HealthSliceStatus::Error);
+        assert_eq!(err_detail.total_requests, 2);
+        assert_eq!(err_detail.success_count, 1);
+        assert_eq!(err_detail.error_count, 1);
+        assert_eq!(err_detail.retry_count, 1);
+        assert!((err_detail.success_rate().unwrap() - 0.5).abs() < 1e-9);
+
+        // Slice at 12:00 has r_retry_ok (Success, retries=1) => Degraded status, 100% success rate
+        let deg_idx = bucket_index(day_start + 12 * 3_600_000, day_start, day_end, 32);
+        let deg_detail = health.slice_details[deg_idx];
+        assert_eq!(deg_detail.status, HealthSliceStatus::Degraded);
+        assert_eq!(deg_detail.total_requests, 1);
+        assert_eq!(deg_detail.success_count, 1);
+        assert_eq!(deg_detail.error_count, 0);
+        assert_eq!(deg_detail.retry_count, 1);
+        assert!((deg_detail.success_rate().unwrap() - 1.0).abs() < 1e-9);
     }
 }

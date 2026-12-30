@@ -2,21 +2,25 @@ use chrono::{Local, TimeZone};
 use cpui::accesskit::Role;
 use cpui::{Align, CursorIcon, IconName, Key, Response, Sizing, Style, Tone, Ui, Widget};
 use token_trace_core::{
-    RequestRecord, RequestScope, RequestStatus, RoutingStatus, UnitMode, format_cache_hit_rate,
-    format_compact_count, format_duration_ms, format_tps, format_usd,
+    RequestRecord, RequestScope, RequestStatus, RoutingStatus, UnitMode, export_requests_json,
+    format_cache_hit_rate, format_compact_count, format_duration_ms, format_tps, format_usd,
 };
+use token_trace_engine::{MAX_REQUEST_COL_WIDTH, TableDensity};
 
+use crate::components::{MetricPillExt, MicroBarExt, MicroBarSegment, TokenUiExt};
 use crate::state::TokenTraceApp;
 use crate::theme::{TokenPalette, anomaly_tone};
 
 /// Matches `cpui 0.4.3`'s `scroll::GUTTER` (`BAR_WIDE 10.0 + 2 * BAR_INSET 2.0`).
 const SCROLLBAR_GUTTER: f32 = 14.0;
 const ROW_PAD_X: f32 = 12.0;
-const COL_GAP: f32 = 12.0;
+const COL_GAP: f32 = 10.0;
 const MIN_COL_WIDTH: f32 = 48.0;
+/// Number of columns rendered in the `请求追踪` virtualized table.
+pub const REQUEST_COLUMN_COUNT: usize = COLUMN_SPECS.len();
 const RESIZE_HANDLE_W: f32 = 7.0;
-/// Centers the 7px resize handle inside the 12px column gap without occupying flex width.
-const RESIZE_HANDLE_PAST: f32 = 10.0;
+/// Centers the 7px resize handle inside the 10px column gap without occupying flex width.
+const RESIZE_HANDLE_PAST: f32 = 8.5;
 
 #[derive(Clone, Copy)]
 struct ColumnSpec {
@@ -38,13 +42,13 @@ const COLUMN_SPECS: [ColumnSpec; 10] = [
     ColumnSpec {
         aria_title: "会话",
         default_width: None,
-        min_width: 140.0,
+        min_width: 188.0,
         align: Align::Start,
         thinking_highlight: false,
     },
     ColumnSpec {
         aria_title: "模型",
-        default_width: Some(188.0),
+        default_width: Some(204.0),
         min_width: MIN_COL_WIDTH,
         align: Align::Start,
         thinking_highlight: false,
@@ -58,7 +62,7 @@ const COLUMN_SPECS: [ColumnSpec; 10] = [
     },
     ColumnSpec {
         aria_title: "速度 / TTFT",
-        default_width: Some(116.0),
+        default_width: Some(148.0),
         min_width: MIN_COL_WIDTH,
         align: Align::End,
         thinking_highlight: false,
@@ -79,7 +83,7 @@ const COLUMN_SPECS: [ColumnSpec; 10] = [
     },
     ColumnSpec {
         aria_title: "缓存命中率",
-        default_width: Some(108.0),
+        default_width: Some(114.0),
         min_width: MIN_COL_WIDTH,
         align: Align::End,
         thinking_highlight: false,
@@ -93,12 +97,33 @@ const COLUMN_SPECS: [ColumnSpec; 10] = [
     },
     ColumnSpec {
         aria_title: "预估费用",
-        default_width: Some(68.0),
+        default_width: Some(76.0),
         min_width: MIN_COL_WIDTH,
         align: Align::End,
         thinking_highlight: false,
     },
 ];
+
+/// Computes the minimum logical content width required by the 10-column table (including row
+/// padding, scrollbar gutter, and inter-column gaps) given current user column overrides.
+pub fn required_table_content_width(widths: &[f32]) -> f32 {
+    let cols_min_sum: f32 = COLUMN_SPECS
+        .iter()
+        .enumerate()
+        .map(|(idx, spec)| {
+            let user_w = widths.get(idx).copied().unwrap_or(-1.0);
+            if user_w >= 0.0 {
+                user_w.max(MIN_COL_WIDTH)
+            } else {
+                spec.default_width.unwrap_or(spec.min_width)
+            }
+        })
+        .sum();
+    cols_min_sum
+        + 2.0 * ROW_PAD_X
+        + SCROLLBAR_GUTTER
+        + (COLUMN_SPECS.len().saturating_sub(1) as f32) * COL_GAP
+}
 
 fn resolved_col_sizing(spec: ColumnSpec, user_width: f32) -> (Sizing, f32) {
     if user_width >= 0.0 {
@@ -123,6 +148,24 @@ fn cell_style(spec: ColumnSpec, user_width: f32) -> Style {
         _ => style.justify_start(),
     };
     style
+}
+
+fn cell_style_with_micro_bar(spec: ColumnSpec, user_width: f32) -> Style {
+    let (sizing, min_w) = resolved_col_sizing(spec, user_width);
+    Style::row()
+        .w(sizing)
+        .min_w(min_w)
+        .items_center()
+        .justify_end()
+}
+
+fn micro_bar_width_for_col(spec: ColumnSpec, user_width: f32) -> f32 {
+    let effective_w = if user_width >= 0.0 {
+        user_width.max(MIN_COL_WIDTH)
+    } else {
+        spec.default_width.unwrap_or(spec.min_width)
+    };
+    (effective_w - 2.0).clamp(24.0, 56.0)
 }
 
 struct HeaderSortCell {
@@ -247,6 +290,7 @@ struct TraceRowWidget<'a> {
     req: &'a RequestRecord,
     widths: &'a [f32],
     selected: bool,
+    density: TableDensity,
     unit: UnitMode,
     palette: TokenPalette,
 }
@@ -266,7 +310,11 @@ impl Widget for TraceRowWidget<'_> {
         let hover_bg = if self.selected {
             sel_bg
         } else {
-            palette.surface_elevated
+            palette.surface_hover
+        };
+        let (pad_top, pad_bottom) = match self.density {
+            TableDensity::Compact => (5.0_f32, 7.0_f32),
+            TableDensity::Comfortable => (9.0_f32, 11.0_f32),
         };
 
         let (_, resp) = ui
@@ -276,10 +324,26 @@ impl Widget for TraceRowWidget<'_> {
             .bg(base_bg)
             .hover(|s| s.bg(hover_bg))
             .children_with_response(|ui| {
+                // Zero-width-impact orbital selection indicator bar on the left margin
+                if self.selected {
+                    ui.container(
+                        Style::default()
+                            .absolute()
+                            .left(0)
+                            .top(2)
+                            .bottom(2)
+                            .w(3)
+                            .rounded_r(2)
+                            .bg(palette.accent),
+                    )
+                    .children(|_| {});
+                }
+
                 ui.row()
                     .w_fill()
                     .px(ROW_PAD_X)
-                    .py(5)
+                    .pt(pad_top)
+                    .pb(pad_bottom)
                     .gap(COL_GAP)
                     .items_center()
                     .children(|ui| {
@@ -433,57 +497,131 @@ impl Widget for TraceRowWidget<'_> {
                                     .truncate();
                             });
 
-                        // Col 7: 缓存命中率 (1 line: optional inline anomaly badge + hit rate)
-                        ui.container(cell_style(COLUMN_SPECS[7], self.widths[7]))
-                            .gap(4)
+                        // Col 7: 缓存命中率 (1 line: optional inline anomaly badge + hit rate + 2px absolute bottom MicroBar)
+                        let cache_bar_w = micro_bar_width_for_col(COLUMN_SPECS[7], self.widths[7]);
+                        ui.container(cell_style_with_micro_bar(COLUMN_SPECS[7], self.widths[7]))
                             .children(|ui| {
-                                if let Some(ref anomaly) = req.cache_anomaly {
-                                    ui.badge(anomaly.kind.display_name_zh())
-                                        .tone(anomaly_tone(anomaly.kind));
+                                ui.row()
+                                    .w_fill()
+                                    .gap(4)
+                                    .items_center()
+                                    .justify_end()
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        if let Some(ref anomaly) = req.cache_anomaly {
+                                            ui.badge(anomaly.kind.display_name_zh())
+                                                .tone(anomaly_tone(anomaly.kind));
+                                        }
+                                        let c = palette.cache_rate_color(req.cache_hit_rate);
+                                        ui.text(format_cache_hit_rate(req.cache_hit_rate))
+                                            .text_size(12.0)
+                                            .font_semibold()
+                                            .text_color(c)
+                                            .tabular_nums(true)
+                                            .truncate();
+                                    });
+                                if let Some(rate) = req.cache_hit_rate.filter(|r| r.is_finite()) {
+                                    ui.container(
+                                        Style::row()
+                                            .absolute()
+                                            .right(0)
+                                            .bottom(-4.5)
+                                            .w(cache_bar_w)
+                                            .h(2),
+                                    )
+                                    .children(|ui| {
+                                        ui.micro_bar(
+                                            rate.clamp(0.0, 1.0) as f32,
+                                            palette.cache_rate_color(req.cache_hit_rate),
+                                            palette.surface_sunken,
+                                        )
+                                        .w_fill()
+                                        .h(2.0)
+                                        .rounded(1.0)
+                                        .aria_label(format!("{} 缓存命中率", req.raw.event_id));
+                                    });
                                 }
-                                let c = palette.cache_rate_color(req.cache_hit_rate);
-                                ui.text(format_cache_hit_rate(req.cache_hit_rate))
-                                    .text_size(12.0)
-                                    .font_semibold()
-                                    .text_color(c)
-                                    .tabular_nums(true)
-                                    .truncate();
                             });
 
-                        // Col 8: 输出(含思考) (1 line: <out>/<think> with purple <think> when > 0, else <out>)
-                        ui.container(cell_style(COLUMN_SPECS[8], self.widths[8]))
-                            .gap(0)
+                        // Col 8: 输出(含思考) (1 line: <out>/<think> with purple <think> when > 0 + 2px absolute bottom MicroBar)
+                        let out_bar_w = micro_bar_width_for_col(COLUMN_SPECS[8], self.widths[8]);
+                        ui.container(cell_style_with_micro_bar(COLUMN_SPECS[8], self.widths[8]))
                             .children(|ui| {
-                                let out_str =
-                                    format_compact_count(req.raw.tokens.output_tokens, self.unit);
-                                if req.raw.tokens.thinking_tokens > 0 {
-                                    let think_str = format_compact_count(
-                                        req.raw.tokens.thinking_tokens,
-                                        self.unit,
-                                    );
-                                    ui.text(out_str)
-                                        .text_size(12.0)
-                                        .font_medium()
-                                        .text_color(palette.text_primary)
-                                        .tabular_nums(true)
-                                        .truncate();
-                                    ui.text("/")
-                                        .text_size(11.5)
-                                        .text_color(palette.text_muted)
-                                        .truncate();
-                                    ui.text(think_str)
-                                        .text_size(12.0)
-                                        .font_medium()
-                                        .text_color(palette.thinking)
-                                        .tabular_nums(true)
-                                        .truncate();
-                                } else {
-                                    ui.text(out_str)
-                                        .text_size(12.0)
-                                        .font_medium()
-                                        .text_color(palette.text_primary)
-                                        .tabular_nums(true)
-                                        .truncate();
+                                ui.row()
+                                    .w_fill()
+                                    .gap(0)
+                                    .items_center()
+                                    .justify_end()
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        let out_str = format_compact_count(
+                                            req.raw.tokens.output_tokens,
+                                            self.unit,
+                                        );
+                                        if req.raw.tokens.thinking_tokens > 0 {
+                                            let think_str = format_compact_count(
+                                                req.raw.tokens.thinking_tokens,
+                                                self.unit,
+                                            );
+                                            ui.text(out_str)
+                                                .text_size(12.0)
+                                                .font_medium()
+                                                .text_color(palette.text_primary)
+                                                .tabular_nums(true)
+                                                .truncate();
+                                            ui.text("/")
+                                                .text_size(11.5)
+                                                .text_color(palette.text_muted)
+                                                .truncate();
+                                            ui.text(think_str)
+                                                .text_size(12.0)
+                                                .font_medium()
+                                                .text_color(palette.thinking)
+                                                .tabular_nums(true)
+                                                .truncate();
+                                        } else {
+                                            ui.text(out_str)
+                                                .text_size(12.0)
+                                                .font_medium()
+                                                .text_color(palette.text_primary)
+                                                .tabular_nums(true)
+                                                .truncate();
+                                        }
+                                    });
+                                if req.raw.tokens.output_tokens > 0 {
+                                    let out = req.raw.tokens.output_tokens as f32;
+                                    let think_frac = (req.raw.tokens.thinking_tokens as f32 / out)
+                                        .clamp(0.0, 1.0);
+                                    let vis_frac = (1.0 - think_frac).clamp(0.0, 1.0);
+                                    let mut segments = Vec::with_capacity(2);
+                                    if vis_frac > 0.0 {
+                                        segments.push(MicroBarSegment::new(
+                                            vis_frac,
+                                            palette.visible_output,
+                                        ));
+                                    }
+                                    if think_frac > 0.0 {
+                                        segments.push(MicroBarSegment::new(
+                                            think_frac,
+                                            palette.thinking,
+                                        ));
+                                    }
+                                    ui.container(
+                                        Style::row()
+                                            .absolute()
+                                            .right(0)
+                                            .bottom(-4.5)
+                                            .w(out_bar_w)
+                                            .h(2),
+                                    )
+                                    .children(|ui| {
+                                        ui.micro_bar_segmented(segments, palette.surface_sunken)
+                                            .w_fill()
+                                            .h(2.0)
+                                            .rounded(1.0)
+                                            .segment_gap(1.0)
+                                            .aria_label(format!("{} 输出构成", req.raw.event_id));
+                                    });
                                 }
                             });
 
@@ -529,6 +667,15 @@ fn render_model_line_one(ui: &mut Ui<'_>, req: &RequestRecord, palette: &TokenPa
     });
 }
 
+enum RowContextAction {
+    OpenDetail(usize),
+    FilterSession(String),
+    FilterParentSession(RequestRecord),
+    FilterModel(String),
+    CopyEventId(String),
+    CopyFullJson(RequestRecord),
+}
+
 /// Renders Tab 2 (`请求追踪`): a full-height variable-height virtualized 10-column sortable &
 /// resizable list capable of smoothly scrolling `50,000+` requests with `event_id`-anchored
 /// selection (1-line compact rows on `Matched`, 2-line rows strictly on `Variant` / `Mismatch`).
@@ -543,6 +690,11 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
     }
 
     let current_sort = app.cpui_table_sort();
+    let prev_density = app.settings.request_table_density;
+    let mut next_density = prev_density;
+    let has_custom_widths = app.has_custom_column_widths();
+    let had_active_resize = app.active_column_resize.is_some();
+
     let mut table_widths = std::mem::take(&mut app.table_column_widths);
     let mut active_resize = app.active_column_resize;
     let pointer_x = ui.pointer().map(|(x, _)| x);
@@ -550,40 +702,97 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
 
     let mut clicked_sort_col: Option<usize> = None;
     let mut clicked_row_idx: Option<usize> = None;
+    let mut right_clicked_row_idx: Option<usize> = None;
+    let mut context_action: Option<RowContextAction> = None;
     let mut resize_still_pressed = false;
+    let mut widths_reset_by_double_click = false;
+    let mut reset_col_widths = false;
 
     let snapshot = &app.snapshot;
     let filtered = &app.view.filtered_indices;
 
     let list_resp = ui.column().fill().px(14).py(10).gap(8).children(|ui| {
-        // Compact telemetry summary strip above the virtual list
-        ui.row()
-            .w_fill()
-            .px(4)
-            .gap(12)
-            .items_center()
-            .children(|ui| {
-                ui.text(format!(
-                    "显示 {} / {} 条请求 · 总 Token {} · 命中率 {} · 预估 {}",
-                    format_compact_count(row_count as u64, unit),
-                    format_compact_count(total_all as u64, unit),
-                    format_compact_count(ov.total_tokens, unit),
-                    format_cache_hit_rate(ov.aggregate_cache_hit_rate),
-                    format_usd(ov.estimated_cost_usd),
-                ))
-                .text_size(12.0)
-                .text_color(palette.text_secondary)
-                .tabular_nums(true)
-                .truncate();
+        let toolbar_w = ui.available_width();
+        let req_count_label = if row_count == total_all {
+            format_compact_count(row_count as u64, unit)
+        } else {
+            format!(
+                "{} / {}",
+                format_compact_count(row_count as u64, unit),
+                format_compact_count(total_all as u64, unit),
+            )
+        };
+        let sort_col_idx = current_sort
+            .map(|s| s.column)
+            .unwrap_or(0)
+            .min(COLUMN_SPECS.len() - 1);
+        let sort_arrow = match current_sort.map(|s| s.direction) {
+            Some(cpui::SortDirection::Ascending) => "↑",
+            _ => "↓",
+        };
+        let sort_label = format!("{} {sort_arrow}", COLUMN_SPECS[sort_col_idx].aria_title);
 
-                ui.spacer();
-                ui.text("↑↓ 选择行 · Enter 打开详情 · Esc 关闭面板")
-                    .text_size(11.0)
-                    .muted()
-                    .truncate();
+        // Orbital Workbench Toolbar: live slice MetricPills + density switcher + reset column widths
+        ui.telemetry_surface(palette)
+            .elevated()
+            .px(10.0)
+            .py(6.0)
+            .rounded(8.0)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.metric_pill("请求数", req_count_label, palette);
+                    ui.metric_pill(
+                        "累计 Token",
+                        format_compact_count(ov.total_tokens, unit),
+                        palette,
+                    );
+                    ui.metric_pill(
+                        "命中率",
+                        format_cache_hit_rate(ov.aggregate_cache_hit_rate),
+                        palette,
+                    )
+                    .value_color(palette.cache_rate_color(ov.aggregate_cache_hit_rate));
+                    ui.metric_pill("预估费用", format_usd(ov.estimated_cost_usd), palette);
+
+                    if toolbar_w >= 960.0 {
+                        ui.metric_pill("排序", sort_label, palette)
+                            .mono_value(false)
+                            .value_color(palette.accent);
+                    }
+
+                    ui.spacer();
+
+                    if toolbar_w >= 1160.0 {
+                        ui.text("↑↓ 选择 · Enter 详情 · 右键取证")
+                            .text_size(11.0)
+                            .muted()
+                            .truncate();
+                    }
+
+                    ui.segmented(&mut next_density)
+                        .small()
+                        .aria_label("表格密度")
+                        .children(|g| {
+                            g.item(TableDensity::Compact, "紧凑");
+                            g.item(TableDensity::Comfortable, "舒适");
+                        });
+
+                    if ui
+                        .button("重置列宽")
+                        .outline()
+                        .small()
+                        .icon(IconName::RotateCcw)
+                        .disabled(!has_custom_widths)
+                        .tooltip("恢复 10 列默认宽度并清除自定义列宽")
+                        .clicked()
+                    {
+                        reset_col_widths = true;
+                    }
+                });
             });
 
-        // Framed Table Container: Sticky 10-Column Header + Variable-Height Virtual List
+        // Framed Table Container: Outer horizontal scroll keeps sticky 10-column header and
+        // variable-height virtual list in exact pixel lockstep whenever content exceeds viewport.
         ui.column()
             .fill()
             .bg(palette.surface)
@@ -591,115 +800,195 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
             .rounded(8)
             .gap(0)
             .children(|ui| {
-                // Sticky Header Row (right-padded by SCROLLBAR_GUTTER to match `ui.list.scrollbar_gutter()`)
-                ui.row()
-                    .w_fill()
-                    .pl(ROW_PAD_X)
-                    .pr(ROW_PAD_X + SCROLLBAR_GUTTER)
-                    .py(7)
-                    .gap(COL_GAP)
-                    .bg(palette.surface_elevated)
-                    .items_center()
-                    .children(|ui| {
-                        for (col_idx, spec) in COLUMN_SPECS.iter().copied().enumerate() {
-                            let (sizing, min_w) = resolved_col_sizing(spec, table_widths[col_idx]);
-                            let sort_dir = current_sort
-                                .filter(|s| s.column == col_idx)
-                                .map(|s| s.direction);
-                            let is_resizing = active_resize.is_some_and(|(c, _, _)| c == col_idx);
+                let viewport_w = ui.available_width();
+                let required_w = required_table_content_width(&table_widths);
+                let content_w = viewport_w.max(required_w);
+                let needs_h_scroll = required_w > viewport_w + 0.5;
 
-                            let wrap_style =
-                                Style::row().w(sizing).min_w(min_w).h(20).items_center();
-                            ui.container(wrap_style).children(|ui| {
-                                let header_resp = ui
-                                    .add(HeaderSortCell {
-                                        spec,
-                                        sort_dir,
-                                        palette: *palette,
-                                    })
-                                    .aria_role(Role::ColumnHeader)
-                                    .aria_label(spec.aria_title)
-                                    .response();
+                let mut h_scroll = ui.scroll().flex_row().fill();
+                if needs_h_scroll {
+                    h_scroll = h_scroll.scrollbar_gutter();
+                }
 
-                                if header_resp.clicked() {
-                                    clicked_sort_col = Some(col_idx);
-                                }
+                h_scroll.children(|ui| {
+                    ui.column().w(content_w).h_fill().gap(0).children(|ui| {
+                        // Sticky Header Row (right-padded by SCROLLBAR_GUTTER to match `ui.list.scrollbar_gutter()`)
+                        ui.row()
+                            .w_fill()
+                            .pl(ROW_PAD_X)
+                            .pr(ROW_PAD_X + SCROLLBAR_GUTTER)
+                            .py(7)
+                            .gap(COL_GAP)
+                            .bg(palette.surface_elevated)
+                            .items_center()
+                            .children(|ui| {
+                                for (col_idx, spec) in COLUMN_SPECS.iter().copied().enumerate() {
+                                    let (sizing, min_w) =
+                                        resolved_col_sizing(spec, table_widths[col_idx]);
+                                    let sort_dir = current_sort
+                                        .filter(|s| s.column == col_idx)
+                                        .map(|s| s.direction);
+                                    let is_resizing =
+                                        active_resize.is_some_and(|(c, _, _)| c == col_idx);
 
-                                // Draggable resize handle centered in the column gap
-                                let handle_resp = ui
-                                    .add(ResizeHandleWidget {
-                                        active: is_resizing,
-                                        palette: *palette,
-                                    })
-                                    .aria_role(Role::Splitter)
-                                    .aria_label(spec.aria_title)
-                                    .response();
+                                    let wrap_style =
+                                        Style::row().w(sizing).min_w(min_w).h(20).items_center();
+                                    ui.container(wrap_style).children(|ui| {
+                                        let header_resp = ui
+                                            .add(HeaderSortCell {
+                                                spec,
+                                                sort_dir,
+                                                palette: *palette,
+                                            })
+                                            .aria_role(Role::ColumnHeader)
+                                            .aria_label(spec.aria_title)
+                                            .response();
 
-                                if handle_resp.double_clicked() {
-                                    table_widths[col_idx] = -1.0;
-                                    if active_resize.is_some_and(|(c, _, _)| c == col_idx) {
-                                        active_resize = None;
-                                    }
-                                } else if handle_resp.pressed() {
-                                    resize_still_pressed = true;
-                                    if let Some(cur_x) = pointer_x {
-                                        let (grab_x, start_w) = match active_resize {
-                                            Some((c, gx, sw)) if c == col_idx => (gx, sw),
-                                            _ => {
-                                                let shown_w = if header_resp.rect().w > 0.0 {
-                                                    header_resp.rect().w
-                                                } else if table_widths[col_idx] >= 0.0 {
-                                                    table_widths[col_idx]
-                                                } else {
-                                                    spec.default_width.unwrap_or(spec.min_width)
-                                                };
-                                                active_resize = Some((col_idx, cur_x, shown_w));
-                                                (cur_x, shown_w)
-                                            }
-                                        };
-                                        let delta = cur_x - grab_x;
-                                        if delta.abs() >= 0.5 {
-                                            table_widths[col_idx] =
-                                                (start_w + delta).max(MIN_COL_WIDTH);
+                                        if header_resp.clicked() {
+                                            clicked_sort_col = Some(col_idx);
                                         }
-                                    }
+
+                                        // Draggable resize handle centered in the column gap
+                                        let handle_resp = ui
+                                            .add(ResizeHandleWidget {
+                                                active: is_resizing,
+                                                palette: *palette,
+                                            })
+                                            .aria_role(Role::Splitter)
+                                            .aria_label(spec.aria_title)
+                                            .response();
+
+                                        if handle_resp.double_clicked() {
+                                            table_widths[col_idx] = -1.0;
+                                            widths_reset_by_double_click = true;
+                                            if active_resize.is_some_and(|(c, _, _)| c == col_idx) {
+                                                active_resize = None;
+                                            }
+                                        } else if handle_resp.pressed() {
+                                            resize_still_pressed = true;
+                                            if let Some(cur_x) = pointer_x {
+                                                let (grab_x, start_w) = match active_resize {
+                                                    Some((c, gx, sw)) if c == col_idx => (gx, sw),
+                                                    _ => {
+                                                        let shown_w = if header_resp.rect().w > 0.0
+                                                        {
+                                                            header_resp.rect().w
+                                                        } else if table_widths[col_idx] >= 0.0 {
+                                                            table_widths[col_idx]
+                                                        } else {
+                                                            spec.default_width
+                                                                .unwrap_or(spec.min_width)
+                                                        };
+                                                        active_resize =
+                                                            Some((col_idx, cur_x, shown_w));
+                                                        (cur_x, shown_w)
+                                                    }
+                                                };
+                                                let delta = cur_x - grab_x;
+                                                if delta.abs() >= 0.5 {
+                                                    table_widths[col_idx] = (start_w + delta)
+                                                        .clamp(
+                                                            MIN_COL_WIDTH,
+                                                            f32::from(MAX_REQUEST_COL_WIDTH),
+                                                        );
+                                                }
+                                            }
+                                        }
+                                    });
                                 }
                             });
-                        }
-                    });
 
-                // 1px Header Divider
-                ui.row().w_fill().h(1).bg(palette.border).children(|_| {});
+                        // 1px Header Divider
+                        ui.row().w_fill().h(1).bg(palette.border).children(|_| {});
 
-                // Variable-Height Virtualized List (builds only visible rows even for 50,000+ entries)
-                ui.list(row_count)
-                    .estimated_row_height(30)
-                    .h_fill()
-                    .scrollbar_gutter()
-                    .row_key(|i| {
-                        snapshot.requests[filtered[i] as usize]
-                            .raw
-                            .event_id
-                            .as_str()
-                    })
-                    .show(|ui, i| {
-                        let req = &snapshot.requests[filtered[i] as usize];
-                        let is_selected = selected_row == Some(i);
-                        let row_resp = ui
-                            .add(TraceRowWidget {
-                                req,
-                                widths: &table_widths,
-                                selected: is_selected,
-                                unit,
-                                palette: *palette,
+                        let estimated_row_h = match next_density {
+                            TableDensity::Compact => 30,
+                            TableDensity::Comfortable => 38,
+                        };
+
+                        // Variable-Height Virtualized List (builds only visible rows even for 50,000+ entries)
+                        ui.list(row_count)
+                            .estimated_row_height(estimated_row_h)
+                            .h_fill()
+                            .scrollbar_gutter()
+                            .row_key(|i| {
+                                snapshot.requests[filtered[i] as usize]
+                                    .raw
+                                    .event_id
+                                    .as_str()
                             })
-                            .aria_role(Role::Row)
-                            .response();
+                            .show(|ui, i| {
+                                let req = &snapshot.requests[filtered[i] as usize];
+                                let is_selected = selected_row == Some(i);
+                                let row_resp = ui
+                                    .add(TraceRowWidget {
+                                        req,
+                                        widths: &table_widths,
+                                        selected: is_selected,
+                                        density: next_density,
+                                        unit,
+                                        palette: *palette,
+                                    })
+                                    .aria_role(Role::Row)
+                                    .response();
 
-                        if row_resp.clicked() {
-                            clicked_row_idx = Some(i);
-                        }
+                                if row_resp.clicked() {
+                                    clicked_row_idx = Some(i);
+                                }
+                                if row_resp.secondary_clicked() {
+                                    right_clicked_row_idx = Some(i);
+                                }
+
+                                let has_parent = req.raw.parent_cascade_id.is_some()
+                                    || req.raw.root_cascade_id.is_some()
+                                    || req.raw.scope == RequestScope::Subagent;
+
+                                ui.context_menu(&row_resp).children(|ui| {
+                                    if ui.menu_item("查看请求详情").icon(IconName::Eye).clicked()
+                                    {
+                                        context_action = Some(RowContextAction::OpenDetail(i));
+                                    }
+                                    if ui.menu_item("仅看此会话").icon(IconName::Filter).clicked()
+                                    {
+                                        context_action = Some(RowContextAction::FilterSession(
+                                            req.raw.conversation_id.clone(),
+                                        ));
+                                    }
+                                    if has_parent
+                                        && ui
+                                            .menu_item("过滤父会话")
+                                            .icon(IconName::Layers)
+                                            .clicked()
+                                    {
+                                        context_action = Some(
+                                            RowContextAction::FilterParentSession(req.clone()),
+                                        );
+                                    }
+                                    if ui.menu_item("按此模型筛选").icon(IconName::Cpu).clicked()
+                                    {
+                                        context_action = Some(RowContextAction::FilterModel(
+                                            req.raw.requested_model.clone(),
+                                        ));
+                                    }
+                                    ui.menu_separator();
+                                    if ui.menu_item("复制 Event ID").icon(IconName::Copy).clicked()
+                                    {
+                                        context_action = Some(RowContextAction::CopyEventId(
+                                            req.raw.event_id.clone(),
+                                        ));
+                                    }
+                                    if ui
+                                        .menu_item("复制完整 JSON")
+                                        .icon(IconName::FileJson)
+                                        .clicked()
+                                    {
+                                        context_action =
+                                            Some(RowContextAction::CopyFullJson(req.clone()));
+                                    }
+                                });
+                            })
                     })
+                })
             })
     });
 
@@ -709,6 +998,15 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
     } else {
         None
     };
+
+    if next_density != prev_density {
+        app.set_request_table_density(next_density);
+    }
+    if reset_col_widths {
+        app.reset_request_column_widths();
+    } else if widths_reset_by_double_click || (had_active_resize && !resize_still_pressed) {
+        app.sync_request_column_widths_to_settings();
+    }
 
     // Apply sort header clicks without ever opening the detail sheet
     if let Some(col_idx) = clicked_sort_col {
@@ -722,8 +1020,47 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
         app.apply_cpui_table_sort(next);
     }
 
+    // Anchor row selection on right-click without opening the detail sheet automatically
+    if let Some(row_idx) = right_clicked_row_idx {
+        app.select_row(Some(row_idx));
+    }
+
+    // Execute forensic row context menu actions immediately
+    let handled_context_action = context_action.is_some();
+    if let Some(action) = context_action {
+        match action {
+            RowContextAction::OpenDetail(row_idx) => {
+                app.select_row(Some(row_idx));
+                app.detail_sheet_requested = true;
+                ui.open_dialog("request-detail");
+            }
+            RowContextAction::FilterSession(conv_id) => {
+                app.filter.conversation_id = Some(conv_id);
+                app.rebuild_view_slice();
+            }
+            RowContextAction::FilterParentSession(rec) => {
+                app.filter_parent_session_of(&rec);
+            }
+            RowContextAction::FilterModel(model) => {
+                app.filter.model = Some(model);
+                app.filter.response_model = None;
+                app.rebuild_view_slice();
+            }
+            RowContextAction::CopyEventId(ev_id) => {
+                ui.copy_text(&ev_id);
+                ui.toast("已复制 Event ID").success();
+            }
+            RowContextAction::CopyFullJson(rec) => {
+                let payload = export_requests_json(&[&rec]).unwrap_or_default();
+                ui.copy_text(&payload);
+                ui.toast("已复制完整请求 JSON").success();
+            }
+        }
+    }
+
     // Open Request Detail Sheet on any data row click (including re-clicking an already-selected row)
     if clicked_sort_col.is_none()
+        && !handled_context_action
         && let Some(row_idx) = clicked_row_idx
     {
         app.select_row(Some(row_idx));
@@ -732,10 +1069,13 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
     }
 
     // Global list keyboard navigation when no modal/sheet blocks input
-    if !ui.is_dialog_open("request-detail")
+    if !handled_context_action
+        && right_clicked_row_idx.is_none()
+        && !ui.is_dialog_open("request-detail")
         && !ui.is_dialog_open("settings")
         && !ui.is_dialog_open("harness-catalog")
         && !ui.is_dialog_open("auto-update")
+        && !ui.is_dialog_open(crate::components::COMMAND_PALETTE_DIALOG_ID)
         && row_count > 0
     {
         if ui.key_pressed(Key::Down) {

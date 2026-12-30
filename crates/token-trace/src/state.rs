@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use token_trace_core::{
@@ -8,12 +9,17 @@ use token_trace_core::{
     SubSource, TimeRangePreset, UnitMode, ViewSlice, evaluate_view_slice,
     evaluate_view_slice_with_tz, export_requests_csv, export_requests_json,
 };
-pub use token_trace_engine::ActiveTab;
+pub use token_trace_engine::{ActiveTab, TableDensity};
 use token_trace_engine::{
     AppSettings, EngineEvent, EngineHandle, EngineProgress, IndexPhase, ScanConfig, ThemeMode,
-    default_app_data_dir, load_default_settings, save_settings_to, settings_file_path,
+    default_app_data_dir, load_default_settings, sanitize_window_size, save_settings_to,
+    settings_file_path,
 };
 
+/// Debounce window before persisting window resize/maximize geometry to `settings.json`.
+pub const WINDOW_GEOMETRY_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
+
+use crate::components::CommandPaletteState;
 use crate::updater::{
     ReleaseInfo, UpdateCheckOutcome, UpdateEvent, UpdateUiState, UpdaterConfig, UpdaterController,
     should_run_auto_update_check,
@@ -97,11 +103,15 @@ pub struct TokenTraceApp {
 
     // Overview interactive UI state
     pub expanded_models: HashSet<String>,
+    pub hovered_token_segment: Option<usize>,
     pub hovered_trend_idx: Option<usize>,
     pub hovered_heatmap_idx: Option<usize>,
+    pub hovered_health_cell: Option<(usize, usize)>,
+    pub hovered_project_bucket: Option<(usize, usize)>,
 
-    // Settings sheet draft state
+    // Settings sheet & catalog drawer draft state
     pub new_custom_path_input: String,
+    pub harness_catalog_query: String,
     pub pending_notice: Option<ActionNotice>,
 
     // Engine lifecycle & live watch telemetry
@@ -126,6 +136,14 @@ pub struct TokenTraceApp {
     // Track whether shortcuts or buttons requested focus/modal open on next pass
     pub pending_open_dialog: Option<&'static str>,
     pub pending_close_dialog: Option<&'static str>,
+    pub command_palette: CommandPaletteState,
+
+    // Window geometry work-area clamp + debounced on-change persistence
+    pub initial_work_area_clamped: bool,
+    pub pending_window_reset: bool,
+    pub pending_window_geom: Option<(u32, u32, bool)>,
+    pub pending_window_geom_since: Option<Instant>,
+    pub last_persisted_window_geom: (u32, u32, bool),
 }
 
 impl TokenTraceApp {
@@ -209,6 +227,10 @@ impl TokenTraceApp {
         live_engine_enabled: bool,
     ) -> Self {
         let initial_tab = settings.last_active_tab;
+        let initial_col_widths =
+            settings.resolved_request_column_widths(crate::requests::REQUEST_COLUMN_COUNT);
+        let (init_w, init_h) = settings.resolved_window_size(None);
+        let init_max = settings.window_maximized;
         Self {
             settings,
             settings_path,
@@ -216,7 +238,7 @@ impl TokenTraceApp {
             chart_metric: ChartMetric::Tokens,
             filter: FilterState::default(),
             sort: SortState::default(),
-            table_column_widths: Vec::new(),
+            table_column_widths: initial_col_widths,
             active_column_resize: None,
             scroll_to_selected: false,
             snapshot: Arc::new(AnalyticsSnapshot::default()),
@@ -228,9 +250,13 @@ impl TokenTraceApp {
             selected_event_id: None,
             detail_sheet_requested: false,
             expanded_models: HashSet::new(),
+            hovered_token_segment: None,
             hovered_trend_idx: None,
             hovered_heatmap_idx: None,
+            hovered_health_cell: None,
+            hovered_project_bucket: None,
             new_custom_path_input: String::new(),
+            harness_catalog_query: String::new(),
             pending_notice: None,
             live_engine_enabled,
             scan_config,
@@ -247,6 +273,12 @@ impl TokenTraceApp {
             quit_on_restart: live_engine_enabled,
             pending_open_dialog: None,
             pending_close_dialog: None,
+            command_palette: CommandPaletteState::default(),
+            initial_work_area_clamped: false,
+            pending_window_reset: false,
+            pending_window_geom: None,
+            pending_window_geom_since: None,
+            last_persisted_window_geom: (init_w, init_h, init_max),
         }
     }
 
@@ -472,6 +504,207 @@ impl TokenTraceApp {
         if self.active_tab != tab || self.settings.last_active_tab != tab {
             self.active_tab = tab;
             self.settings.last_active_tab = tab;
+            self.persist_settings();
+        }
+    }
+
+    /// Sets the sidebar collapsed state and persists it to `settings.json` when changed.
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
+        if self.settings.sidebar_collapsed != collapsed {
+            self.settings.sidebar_collapsed = collapsed;
+            self.persist_settings();
+        }
+    }
+
+    /// Toggles the sidebar between expanded navigation and compact icon rail, persisting state.
+    pub fn toggle_sidebar_collapsed(&mut self) {
+        self.set_sidebar_collapsed(!self.settings.sidebar_collapsed);
+    }
+
+    /// Switches the Request Trace row spacing density and persists it to `settings.json`.
+    pub fn set_request_table_density(&mut self, density: TableDensity) {
+        if self.settings.request_table_density != density {
+            self.settings.request_table_density = density;
+            self.persist_settings();
+        }
+    }
+
+    /// Returns whether any Request Trace column currently has a user-resized width override.
+    pub fn has_custom_column_widths(&self) -> bool {
+        self.table_column_widths
+            .iter()
+            .any(|&w| w.is_finite() && w >= 0.0)
+    }
+
+    /// Persists live Request Trace column widths into `settings.json` strictly when changed.
+    pub fn sync_request_column_widths_to_settings(&mut self) -> bool {
+        if self
+            .settings
+            .update_request_column_widths(&self.table_column_widths)
+        {
+            self.persist_settings();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restores all Request Trace columns back to default layout widths and clears persisted overrides.
+    pub fn reset_request_column_widths(&mut self) {
+        self.table_column_widths.clear();
+        self.table_column_widths
+            .resize(crate::requests::REQUEST_COLUMN_COUNT, -1.0);
+        self.active_column_resize = None;
+        if self
+            .settings
+            .update_request_column_widths(&self.table_column_widths)
+        {
+            self.persist_settings();
+        }
+    }
+
+    /// Clears saved window size/maximized state and custom Request Trace column widths,
+    /// persisting defaults to `settings.json` and scheduling desktop window restoration.
+    pub fn reset_window_and_column_layout(&mut self) {
+        let mut changed = false;
+        if self.settings.window_width.take().is_some() {
+            changed = true;
+        }
+        if self.settings.window_height.take().is_some() {
+            changed = true;
+        }
+        if self.settings.window_maximized {
+            self.settings.window_maximized = false;
+            changed = true;
+        }
+        self.table_column_widths.clear();
+        self.table_column_widths
+            .resize(crate::requests::REQUEST_COLUMN_COUNT, -1.0);
+        self.active_column_resize = None;
+        if self.settings.request_column_widths.take().is_some() {
+            changed = true;
+        }
+        let (def_w, def_h) = self.settings.resolved_window_size(None);
+        self.last_persisted_window_geom = (def_w, def_h, false);
+        self.pending_window_geom = None;
+        self.pending_window_geom_since = None;
+        self.pending_window_reset = self.live_engine_enabled;
+        if changed {
+            self.persist_settings();
+        }
+        self.pending_notice = Some(ActionNotice {
+            is_error: false,
+            message: "已重置窗口与列宽布局".to_string(),
+        });
+    }
+
+    /// Computes a safe first-frame resize target when the unmaximized window exceeds the active
+    /// monitor's logical `work_area` (for example launching `1540×920` on a `1440×900` laptop).
+    /// Updates the in-memory baseline when clamping so automatic monitor fitting never overwrites
+    /// a saved larger preference unless the user explicitly resizes afterwards.
+    pub fn compute_initial_work_area_clamp(
+        &mut self,
+        current_size: (f32, f32),
+        maximized: bool,
+        work_area: (f32, f32),
+    ) -> Option<(u32, u32)> {
+        if maximized {
+            return None;
+        }
+        let (cur_w, cur_h) = current_size;
+        if !cur_w.is_finite() || !cur_h.is_finite() || cur_w < 1.0 || cur_h < 1.0 {
+            return None;
+        }
+        let (target_w, target_h) = self.settings.resolved_window_size(Some(work_area));
+        let cur_w_u32 = cur_w.round() as u32;
+        let cur_h_u32 = cur_h.round() as u32;
+        if cur_w_u32 > target_w || cur_h_u32 > target_h {
+            self.last_persisted_window_geom = (target_w, target_h, false);
+            return Some((target_w, target_h));
+        }
+        None
+    }
+
+    /// Observes the live logical window size and maximized state, debouncing resize drags and
+    /// persisting to `settings.json` strictly when geometry actually changed.
+    ///
+    /// While maximized, the previously recorded unmaximized `(width, height)` is preserved so
+    /// restoring the window returns to the user's normal size.
+    ///
+    /// Returns `Some(remaining)` while waiting for the debounce window to elapse so callers can
+    /// schedule a single wake via `ui.request_repaint_after(remaining)`, or `None` once idle or
+    /// persisted.
+    pub fn observe_window_geometry(
+        &mut self,
+        width: f32,
+        height: f32,
+        maximized: bool,
+        now: Instant,
+    ) -> Option<Duration> {
+        if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+            return None;
+        }
+        let candidate = if maximized {
+            (
+                self.last_persisted_window_geom.0,
+                self.last_persisted_window_geom.1,
+                true,
+            )
+        } else {
+            let (w, h) = sanitize_window_size(width.round() as u32, height.round() as u32);
+            (w, h, false)
+        };
+
+        if candidate == self.last_persisted_window_geom {
+            self.pending_window_geom = None;
+            self.pending_window_geom_since = None;
+            return None;
+        }
+
+        if self.pending_window_geom != Some(candidate) {
+            self.pending_window_geom = Some(candidate);
+            self.pending_window_geom_since = Some(now);
+            return Some(WINDOW_GEOMETRY_PERSIST_DEBOUNCE);
+        }
+
+        let since = self.pending_window_geom_since.unwrap_or(now);
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < WINDOW_GEOMETRY_PERSIST_DEBOUNCE {
+            return Some(WINDOW_GEOMETRY_PERSIST_DEBOUNCE - elapsed);
+        }
+
+        self.commit_window_geometry(candidate);
+        None
+    }
+
+    /// Immediately flushes any pending debounced window geometry change (e.g. on window close).
+    pub fn flush_pending_window_geometry(&mut self) -> bool {
+        let Some(candidate) = self.pending_window_geom.take() else {
+            return false;
+        };
+        self.pending_window_geom_since = None;
+        if candidate == self.last_persisted_window_geom {
+            return false;
+        }
+        self.commit_window_geometry(candidate);
+        true
+    }
+
+    fn commit_window_geometry(&mut self, geom: (u32, u32, bool)) {
+        let (w, h, maximized) = geom;
+        let changed = self.settings.window_maximized != maximized
+            || (!maximized
+                && (self.settings.window_width != Some(w)
+                    || self.settings.window_height != Some(h)));
+        if !maximized {
+            self.settings.window_width = Some(w);
+            self.settings.window_height = Some(h);
+        }
+        self.settings.window_maximized = maximized;
+        self.last_persisted_window_geom = geom;
+        self.pending_window_geom = None;
+        self.pending_window_geom_since = None;
+        if changed {
             self.persist_settings();
         }
     }
@@ -823,5 +1056,210 @@ impl TokenTraceApp {
             }
         }
         self.rebuild_view_slice();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use token_trace_engine::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, load_settings_from};
+
+    fn make_test_app(settings: AppSettings, path: PathBuf) -> TokenTraceApp {
+        TokenTraceApp::with_snapshot(Arc::new(AnalyticsSnapshot::default()), settings, path, None)
+    }
+
+    #[test]
+    fn window_geometry_persists_only_on_actual_change_and_preserves_normal_size_when_maximized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut app = make_test_app(AppSettings::default(), path.clone());
+        let t0 = Instant::now();
+
+        // 1. Unchanged default 1540x920 unmaximized performs zero disk writes.
+        assert!(
+            app.observe_window_geometry(
+                DEFAULT_WINDOW_WIDTH as f32,
+                DEFAULT_WINDOW_HEIGHT as f32,
+                false,
+                t0
+            )
+            .is_none()
+        );
+        assert!(
+            !path.exists(),
+            "unchanged default geometry must not touch settings.json"
+        );
+
+        // 2. Active resize drag debounces without writing until stable >= 250ms.
+        let rem1 = app.observe_window_geometry(1620.0, 960.0, false, t0);
+        assert!(rem1.is_some());
+        assert!(!path.exists());
+
+        let rem2 =
+            app.observe_window_geometry(1680.0, 980.0, false, t0 + Duration::from_millis(100));
+        assert!(rem2.is_some());
+        assert!(!path.exists());
+
+        // Still inside debounce window after last change
+        let rem3 =
+            app.observe_window_geometry(1680.0, 980.0, false, t0 + Duration::from_millis(260));
+        assert!(rem3.is_some());
+        assert!(!path.exists());
+
+        // Past debounce window -> writes once to settings.json
+        assert!(
+            app.observe_window_geometry(1680.0, 980.0, false, t0 + Duration::from_millis(360),)
+                .is_none()
+        );
+        assert!(path.exists());
+        let persisted = load_settings_from(&path);
+        assert_eq!(persisted.window_width, Some(1680));
+        assert_eq!(persisted.window_height, Some(980));
+        assert!(!persisted.window_maximized);
+
+        // 3. Subsequent identical frames perform zero disk writes (check via file removal sentinel).
+        std::fs::remove_file(&path).unwrap();
+        for step in 1..=5 {
+            assert!(
+                app.observe_window_geometry(
+                    1680.0,
+                    980.0,
+                    false,
+                    t0 + Duration::from_millis(400 + step * 50),
+                )
+                .is_none()
+            );
+        }
+        assert!(
+            !path.exists(),
+            "steady unchanged frames must perform zero disk writes"
+        );
+
+        // 4. Maximizing at 2560x1400 persists window_maximized=true while preserving 1680x980!
+        let t_max = t0 + Duration::from_millis(1000);
+        assert!(
+            app.observe_window_geometry(2560.0, 1400.0, true, t_max)
+                .is_some()
+        );
+        assert!(
+            app.observe_window_geometry(
+                2560.0,
+                1400.0,
+                true,
+                t_max + WINDOW_GEOMETRY_PERSIST_DEBOUNCE
+            )
+            .is_none()
+        );
+        let max_persisted = load_settings_from(&path);
+        assert!(max_persisted.window_maximized);
+        assert_eq!(max_persisted.window_width, Some(1680));
+        assert_eq!(max_persisted.window_height, Some(980));
+
+        // 5. Minimized/zero-size frame (0x0 on Windows) is safely ignored.
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            app.observe_window_geometry(0.0, 0.0, false, t_max + Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(!path.exists());
+
+        // 6. Unmaximizing back to 1680x980 and flushing immediately on close persists cleanly.
+        assert!(
+            app.observe_window_geometry(1680.0, 980.0, false, t_max + Duration::from_secs(2))
+                .is_some()
+        );
+        assert!(app.flush_pending_window_geometry());
+        let restored = load_settings_from(&path);
+        assert!(!restored.window_maximized);
+        assert_eq!(restored.window_width, Some(1680));
+        assert_eq!(restored.window_height, Some(980));
+    }
+
+    #[test]
+    fn initial_work_area_clamp_fits_smaller_monitor_without_clobbering_saved_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = AppSettings {
+            window_width: Some(1680),
+            window_height: Some(980),
+            ..Default::default()
+        };
+        let mut app = make_test_app(settings, path.clone());
+
+        // Clamps oversized 1680x980 to a 1440x860 laptop work area.
+        assert_eq!(
+            app.compute_initial_work_area_clamp((1680.0, 980.0), false, (1440.0, 860.0)),
+            Some((1440, 860))
+        );
+        // Subsequent observation of the clamped size does NOT overwrite saved 1680x980 on disk.
+        assert!(
+            app.observe_window_geometry(1440.0, 860.0, false, Instant::now())
+                .is_none()
+        );
+        assert!(!path.exists());
+        assert_eq!(app.settings.window_width, Some(1680));
+        assert_eq!(app.settings.window_height, Some(980));
+
+        // Maximized window is never clamped down.
+        assert_eq!(
+            app.compute_initial_work_area_clamp((2560.0, 1440.0), true, (1440.0, 860.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn request_density_column_width_persistence_and_layout_reset_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let initial_settings = AppSettings {
+            window_width: Some(1680),
+            window_height: Some(980),
+            window_maximized: true,
+            request_table_density: TableDensity::Comfortable,
+            request_column_widths: Some(vec![None, None, Some(280), None, Some(180)]),
+            ..Default::default()
+        };
+        let mut app = make_test_app(initial_settings, path.clone());
+
+        // Initial column widths restored cleanly with clamping and -1.0 defaults
+        assert_eq!(app.table_column_widths.len(), 10);
+        assert_eq!(app.table_column_widths[2], 280.0);
+        assert_eq!(app.table_column_widths[4], 180.0);
+        assert!(app.table_column_widths[0] < 0.0);
+        assert!(app.has_custom_column_widths());
+
+        // Density switch persists immediately
+        app.set_request_table_density(TableDensity::Compact);
+        assert_eq!(app.settings.request_table_density, TableDensity::Compact);
+        assert_eq!(
+            load_settings_from(&path).request_table_density,
+            TableDensity::Compact
+        );
+
+        // Column width sync persists clamped overrides
+        app.table_column_widths[2] = 312.6;
+        assert!(app.sync_request_column_widths_to_settings());
+        let saved = load_settings_from(&path);
+        assert_eq!(saved.request_column_widths.as_ref().unwrap()[2], Some(313));
+        assert!(!app.sync_request_column_widths_to_settings());
+
+        // Resetting column widths clears to None
+        app.reset_request_column_widths();
+        assert!(!app.has_custom_column_widths());
+        assert_eq!(load_settings_from(&path).request_column_widths, None);
+
+        // Re-customize then reset both window and column layout in one shot
+        app.table_column_widths[1] = 240.0;
+        app.sync_request_column_widths_to_settings();
+        app.reset_window_and_column_layout();
+        assert!(!app.has_custom_column_widths());
+        assert_eq!(app.settings.window_width, None);
+        assert_eq!(app.settings.window_height, None);
+        assert!(!app.settings.window_maximized);
+        let cleared = load_settings_from(&path);
+        assert_eq!(cleared.window_width, None);
+        assert_eq!(cleared.window_height, None);
+        assert!(!cleared.window_maximized);
+        assert_eq!(cleared.request_column_widths, None);
     }
 }

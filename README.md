@@ -15,7 +15,7 @@
 ## 核心特性
 
 - **逐条请求级追踪**：直观展示每条请求的输入/输出 Token 用量、**缓存率（Cache Hit Rate）** 与 **生成速度（Tokens/s）** 等详情信息。
-- **本地数据聚合统计**：多维度汇总统计本地 Token 使用详情、缓存复用情况与速度表现，全局消耗一目了然。
+- **星轨遥测工作台与取证级检查器**：内置深空星轨/瓷白实验室双主题、`⌘K` 全局命令面板与可折叠侧栏；`数据概览` 集成交互式 32 分片微型图、实时异常诊断脉冲条、移动平均趋势图、371 天活跃热力图与双维下钻健康度时间轴；`请求追踪` 支撑 `50,000+` 行 10 列零裁切虚拟列表、行右键取证菜单以及带 `TTFT`/`Streaming` 时延瀑布流与上下文分类占比的滑出式详情检查器。
 - **零侵入直读本地文件**：直接只读访问各 AI Harness 在本地生成的文件，不劫持网络流量、不安装证书、不改动原有工具的任何配置，纯本地运行，安全无感。
 - **一键原生桌面集成与自动更新**：支持通过 npm（`npx` / `npm i -g`）跨平台分发并原生安装至系统应用目录，内置纯 Rust 应用内自动更新（支持 `registry.npmjs.org` 与 `registry.npmmirror.com` 镜像回退，强制先验 `SHA-512` 完整性摘要再原子替换重启）。
 - **Rust + `cpui` 高效快速**：底层使用 Rust 编写，UI 采用 [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui)（即时模式、纯 CPU 渲染原生桌面框架），无需 Electron/WebView 或重型 GPU 上下文，轻量快速地呈现本地 Token 详情与统计数据。
@@ -174,7 +174,7 @@ cargo build --release --locked --bin token-trace
 
 - **版本一致性强校验**：工作流严格校验 `Cargo.toml` `[workspace.package].version`、全部 7 个 `npm/*/package.json`（含 `@token-trace/app` 的精确 `optionalDependencies`）以及 `v*` 标签去掉前缀后的版本号完全一致，不一致时立即失败（`exit 1`）并阻断所有发布。
 - **手动演练（`workflow_dispatch`）**：在任意非 `v*` 分支手动触发 `Release` 工作流，将编译并校验全部 6 个目标平台，生成 6 个 GitHub Release 归档包 + `SHA256SUMS.txt`（上传为 `token-trace-release-assets`），同时通过 `pack-npm` 打包并离线校验全部 7 个 `@token-trace/*` `.tgz` 包（上传为 `token-trace-npm-tarballs`），**不会**创建或修改任何 GitHub Release，也**不会**执行 `npm publish`。
-- **正式发布（推送 `v*` 标签）**：推送匹配 `v*` 的标签（例如 `git tag v0.3.1 && git push origin v0.3.1`；包含 `-` 的预发布标签如 `v0.3.1-rc.1` 会自动标记为 GitHub Pre-release 并以 npm `--tag next` 发布），工作流在全部 6 个平台构建、`bundle` 与 `pack-npm` 校验通过后：
+- **正式发布（推送 `v*` 标签）**：推送匹配 `v*` 的标签（例如 `git tag v0.5.0 && git push origin v0.5.0`；包含 `-` 的预发布标签如 `v0.5.0-rc.1` 会自动标记为 GitHub Pre-release 并以 npm `--tag next` 发布），工作流在全部 6 个平台构建、`bundle` 与 `pack-npm` 校验通过后：
   1. 自动创建或幂等更新对应 GitHub Release，附带自动生成的 Release Notes、6 个归档包与 `SHA256SUMS.txt`。
   2. 通过 npm OIDC Trusted Publishing（`permissions: id-token: write`、`Node.js >= 22.14`、`npm >= 11.5.1`、`--provenance --access public`）按序幂等发布：先发布全部 6 个 `@token-trace/<os>-<arch>` 平台包，轮询确认全部 6 个平台包在 `registry.npmjs.org` 可解析后，最后发布 `@token-trace/app`。
 

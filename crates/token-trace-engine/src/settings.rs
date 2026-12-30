@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use token_trace_core::{TimeRangePreset, UnitMode};
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1540;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 920;
+pub const MIN_WINDOW_WIDTH: u32 = 1024;
+pub const MIN_WINDOW_HEIGHT: u32 = 680;
+pub const MAX_WINDOW_WIDTH: u32 = 7680;
+pub const MAX_WINDOW_HEIGHT: u32 = 4320;
+pub const MIN_REQUEST_COL_WIDTH: u16 = 48;
+pub const MAX_REQUEST_COL_WIDTH: u16 = 1200;
 
 /// Concrete light or dark UI palette resolved from [`ThemeMode`] and host OS appearance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,6 +86,78 @@ pub enum ActiveTab {
     Requests,
 }
 
+/// Row vertical spacing density for the Request Trace virtualized list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TableDensity {
+    #[default]
+    Compact,
+    Comfortable,
+}
+
+impl TableDensity {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            TableDensity::Compact => "紧凑",
+            TableDensity::Comfortable => "舒适",
+        }
+    }
+}
+
+/// Sanitizes a single Request Trace column width override into `[MIN_REQUEST_COL_WIDTH..=MAX_REQUEST_COL_WIDTH]`.
+pub fn sanitize_request_column_width(px: u16) -> u16 {
+    px.clamp(MIN_REQUEST_COL_WIDTH, MAX_REQUEST_COL_WIDTH)
+}
+
+fn deserialize_request_column_widths<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<Option<u16>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let width = match item {
+            serde_json::Value::Null => None,
+            serde_json::Value::Number(num) => {
+                if let Some(u) = num.as_u64() {
+                    let clamped = u.min(u64::from(MAX_REQUEST_COL_WIDTH)) as u16;
+                    Some(sanitize_request_column_width(clamped))
+                } else if let Some(i) = num.as_i64() {
+                    if i < 0 {
+                        None
+                    } else {
+                        let clamped = (i as u64).min(u64::from(MAX_REQUEST_COL_WIDTH)) as u16;
+                        Some(sanitize_request_column_width(clamped))
+                    }
+                } else if let Some(f) = num.as_f64() {
+                    if !f.is_finite() || f < 0.0 {
+                        None
+                    } else {
+                        let rounded = f.round().clamp(
+                            f64::from(MIN_REQUEST_COL_WIDTH),
+                            f64::from(MAX_REQUEST_COL_WIDTH),
+                        ) as u16;
+                        Some(sanitize_request_column_width(rounded))
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        out.push(width);
+    }
+    if out.iter().all(Option::is_none) {
+        Ok(None)
+    } else {
+        Ok(Some(out))
+    }
+}
+
 /// Persisted user settings stored in `%LOCALAPPDATA%\token-trace\settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +169,13 @@ pub struct AppSettings {
     pub last_active_tab: ActiveTab,
     pub auto_check_updates: bool,
     pub last_update_check_ms: Option<i64>,
+    pub window_width: Option<u32>,
+    pub window_height: Option<u32>,
+    pub window_maximized: bool,
+    pub sidebar_collapsed: bool,
+    pub request_table_density: TableDensity,
+    #[serde(default, deserialize_with = "deserialize_request_column_widths")]
+    pub request_column_widths: Option<Vec<Option<u16>>>,
 }
 
 impl Default for AppSettings {
@@ -101,6 +188,96 @@ impl Default for AppSettings {
             last_active_tab: ActiveTab::Overview,
             auto_check_updates: true,
             last_update_check_ms: None,
+            window_width: None,
+            window_height: None,
+            window_maximized: false,
+            sidebar_collapsed: false,
+            request_table_density: TableDensity::Compact,
+            request_column_widths: None,
+        }
+    }
+}
+
+/// Sanitizes a logical window `(width, height)` pair into `[MIN_WINDOW_*..=MAX_WINDOW_*]`.
+pub fn sanitize_window_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+        height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+    )
+}
+
+impl AppSettings {
+    /// Resolves the effective logical window size from persisted settings, falling back to
+    /// `DEFAULT_WINDOW_WIDTH × DEFAULT_WINDOW_HEIGHT` (`1540×920`) when omitted or zero,
+    /// clamping within `[MIN_WINDOW_*..=MAX_WINDOW_*]`, and optionally clamping against an
+    /// active monitor's logical `work_area` `(width, height)` without going below the minimum
+    /// window size (`1024×680`).
+    pub fn resolved_window_size(&self, work_area: Option<(f32, f32)>) -> (u32, u32) {
+        let raw_w = self
+            .window_width
+            .filter(|&w| w > 0)
+            .unwrap_or(DEFAULT_WINDOW_WIDTH);
+        let raw_h = self
+            .window_height
+            .filter(|&h| h > 0)
+            .unwrap_or(DEFAULT_WINDOW_HEIGHT);
+        let (mut w, mut h) = sanitize_window_size(raw_w, raw_h);
+        if let Some((area_w, area_h)) = work_area {
+            if area_w.is_finite() && area_w > 0.0 {
+                let max_w = (area_w.floor() as u32).max(MIN_WINDOW_WIDTH);
+                w = w.min(max_w);
+            }
+            if area_h.is_finite() && area_h > 0.0 {
+                let max_h = (area_h.floor() as u32).max(MIN_WINDOW_HEIGHT);
+                h = h.min(max_h);
+            }
+        }
+        (w, h)
+    }
+
+    /// Resolves persisted Request Trace column width overrides into a `col_count`-length `Vec<f32>`
+    /// where non-customized columns hold the `-1.0` default sentinel and customized columns are
+    /// clamped within `[MIN_REQUEST_COL_WIDTH..=MAX_REQUEST_COL_WIDTH]`.
+    pub fn resolved_request_column_widths(&self, col_count: usize) -> Vec<f32> {
+        let mut widths = vec![-1.0_f32; col_count];
+        if let Some(saved) = &self.request_column_widths {
+            for (dst, src) in widths.iter_mut().zip(saved.iter()) {
+                if let Some(px) = src {
+                    *dst = f32::from(sanitize_request_column_width(*px));
+                }
+            }
+        }
+        widths
+    }
+
+    /// Encodes live table column widths (`-1.0` sentinel for default columns, `>= 0.0` for custom
+    /// widths) into `request_column_widths`, collapsing all-default states back to `None`.
+    /// Returns `true` if `request_column_widths` actually changed.
+    pub fn update_request_column_widths(&mut self, live_widths: &[f32]) -> bool {
+        let encoded: Vec<Option<u16>> = live_widths
+            .iter()
+            .map(|&w| {
+                if w.is_finite() && w >= 0.0 {
+                    let rounded = w.round().clamp(
+                        f32::from(MIN_REQUEST_COL_WIDTH),
+                        f32::from(MAX_REQUEST_COL_WIDTH),
+                    ) as u16;
+                    Some(sanitize_request_column_width(rounded))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let next = if encoded.iter().all(Option::is_none) {
+            None
+        } else {
+            Some(encoded)
+        };
+        if self.request_column_widths != next {
+            self.request_column_widths = next;
+            true
+        } else {
+            false
         }
     }
 }
@@ -195,6 +372,19 @@ mod tests {
         assert_eq!(defaults.last_active_tab, ActiveTab::Overview);
         assert!(defaults.auto_check_updates);
         assert_eq!(defaults.last_update_check_ms, None);
+        assert_eq!(defaults.window_width, None);
+        assert_eq!(defaults.window_height, None);
+        assert!(!defaults.window_maximized);
+        assert!(!defaults.sidebar_collapsed);
+        assert_eq!(defaults.request_table_density, TableDensity::Compact);
+        assert_eq!(defaults.request_column_widths, None);
+        assert_eq!(defaults.resolved_request_column_widths(10), vec![-1.0; 10]);
+        assert_eq!(TableDensity::Compact.label_zh(), "紧凑");
+        assert_eq!(TableDensity::Comfortable.label_zh(), "舒适");
+        assert_eq!(
+            defaults.resolved_window_size(None),
+            (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        );
         assert_eq!(ResolvedTheme::default(), ResolvedTheme::Light);
         assert!(!ResolvedTheme::Light.is_dark());
         assert!(ResolvedTheme::Dark.is_dark());
@@ -244,6 +434,23 @@ mod tests {
                     last_active_tab: tab,
                     auto_check_updates: false,
                     last_update_check_ms: Some(1_765_000_000_000),
+                    window_width: Some(1680),
+                    window_height: Some(980),
+                    window_maximized: true,
+                    sidebar_collapsed: true,
+                    request_table_density: TableDensity::Comfortable,
+                    request_column_widths: Some(vec![
+                        None,
+                        None,
+                        Some(260),
+                        None,
+                        Some(172),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ]),
                 };
                 save_settings_to(&path, &s).unwrap();
                 let loaded = load_settings_from(&path);
@@ -294,6 +501,13 @@ mod tests {
         assert_eq!(loaded_legacy.last_active_tab, ActiveTab::Overview);
         assert!(loaded_legacy.auto_check_updates);
         assert_eq!(loaded_legacy.last_update_check_ms, None);
+        assert_eq!(loaded_legacy.window_width, None);
+        assert_eq!(loaded_legacy.window_height, None);
+        assert!(!loaded_legacy.window_maximized);
+        assert!(!loaded_legacy.sidebar_collapsed);
+        assert_eq!(loaded_legacy.request_table_density, TableDensity::Compact);
+        assert_eq!(loaded_legacy.request_column_widths, None);
+        assert_eq!(loaded_legacy.resolved_window_size(None), (1540, 920));
 
         // Persisted `"last_active_tab": "Requests"` restores cleanly
         let requests_tab = dir.path().join("requests_tab.json");
@@ -321,5 +535,151 @@ mod tests {
             std::fs::write(&p, format!(r#"{{"theme":"{raw}"}}"#)).unwrap();
             assert_eq!(load_settings_from(&p).theme, expected);
         }
+    }
+
+    #[test]
+    fn resolved_window_size_sanitizes_bounds_and_clamps_to_work_area() {
+        // Default / missing / zero values fall back to 1540x920
+        assert_eq!(
+            AppSettings::default().resolved_window_size(None),
+            (1540, 920)
+        );
+        let zeros = AppSettings {
+            window_width: Some(0),
+            window_height: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(zeros.resolved_window_size(None), (1540, 920));
+
+        // Undersized values clamp up to minimum 1024x680
+        let tiny = AppSettings {
+            window_width: Some(320),
+            window_height: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(tiny.resolved_window_size(None), (1024, 680));
+
+        // Oversized values clamp down to 7680x4320 without monitor info
+        let huge = AppSettings {
+            window_width: Some(20_000),
+            window_height: Some(12_000),
+            ..Default::default()
+        };
+        assert_eq!(huge.resolved_window_size(None), (7680, 4320));
+
+        // Small laptop display work area (1440x860) clamps default 1540x920 safely
+        assert_eq!(
+            AppSettings::default().resolved_window_size(Some((1440.0, 860.0))),
+            (1440, 860)
+        );
+
+        // Large external display (2560x1400) preserves saved 1680x960
+        let saved = AppSettings {
+            window_width: Some(1680),
+            window_height: Some(960),
+            ..Default::default()
+        };
+        assert_eq!(
+            saved.resolved_window_size(Some((2560.0, 1400.0))),
+            (1680, 960)
+        );
+
+        // Work area smaller than minimum window size never clamps below 1024x680
+        assert_eq!(
+            saved.resolved_window_size(Some((800.0, 600.0))),
+            (1024, 680)
+        );
+
+        // Non-finite or non-positive work area values are ignored safely
+        assert_eq!(
+            saved.resolved_window_size(Some((f32::NAN, -100.0))),
+            (1680, 960)
+        );
+    }
+
+    #[test]
+    fn request_table_density_and_column_widths_sanitize_clamping_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Corrupt / out-of-range / floating / negative column widths deserialize safely without
+        // dropping sibling settings fields.
+        let extreme = dir.path().join("extreme_widths.json");
+        std::fs::write(
+            &extreme,
+            r#"{
+                "theme": "Dark",
+                "request_table_density": "Comfortable",
+                "request_column_widths": [0, 12, 264.6, -1, null, 99999, "bad"]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(&extreme);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.request_table_density, TableDensity::Comfortable);
+        assert_eq!(
+            loaded.request_column_widths,
+            Some(vec![
+                Some(MIN_REQUEST_COL_WIDTH),
+                Some(MIN_REQUEST_COL_WIDTH),
+                Some(265),
+                None,
+                None,
+                Some(MAX_REQUEST_COL_WIDTH),
+                None,
+            ])
+        );
+        let resolved = loaded.resolved_request_column_widths(10);
+        assert_eq!(
+            resolved,
+            vec![
+                48.0, 48.0, 265.0, -1.0, -1.0, 1200.0, -1.0, -1.0, -1.0, -1.0
+            ]
+        );
+
+        // All-null or empty arrays collapse cleanly back to None.
+        let all_null = dir.path().join("all_null.json");
+        std::fs::write(
+            &all_null,
+            r#"{"theme":"Light","request_column_widths":[null,-1,null]}"#,
+        )
+        .unwrap();
+        let loaded_null = load_settings_from(&all_null);
+        assert_eq!(loaded_null.theme, ThemeMode::Light);
+        assert_eq!(loaded_null.request_column_widths, None);
+
+        // Non-array corrupted field preserves sibling fields and falls back to None.
+        let malformed = dir.path().join("malformed_widths.json");
+        std::fs::write(
+            &malformed,
+            r#"{"theme":"Dark","request_column_widths":"corrupted"}"#,
+        )
+        .unwrap();
+        let loaded_malformed = load_settings_from(&malformed);
+        assert_eq!(loaded_malformed.theme, ThemeMode::Dark);
+        assert_eq!(loaded_malformed.request_column_widths, None);
+
+        // Direct in-memory clamping + update_request_column_widths round-trip + clear to None.
+        let mut s = AppSettings {
+            request_column_widths: Some(vec![Some(10), Some(5000)]),
+            ..Default::default()
+        };
+        assert_eq!(
+            s.resolved_request_column_widths(4),
+            vec![48.0, 1200.0, -1.0, -1.0]
+        );
+
+        let live = vec![-1.0, -1.0, 284.4, -1.0, 20.0, 2500.0];
+        assert!(s.update_request_column_widths(&live));
+        assert_eq!(
+            s.request_column_widths,
+            Some(vec![None, None, Some(284), None, Some(48), Some(1200)])
+        );
+        // Repeating the identical widths reports unchanged (no redundant disk write).
+        assert!(!s.update_request_column_widths(&live));
+
+        // Resetting all columns to -1.0 clears request_column_widths back to None.
+        assert!(s.update_request_column_widths(&[-1.0; 10]));
+        assert_eq!(s.request_column_widths, None);
+        assert!(!s.update_request_column_widths(&[-1.0; 10]));
     }
 }

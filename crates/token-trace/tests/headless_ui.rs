@@ -51,7 +51,7 @@ fn make_harness_with_size(app: TokenTraceApp, width: u32, height: u32) -> Harnes
 }
 
 fn make_harness(app: TokenTraceApp) -> Harness<TokenTraceApp> {
-    make_harness_with_size(app, 1360, 860)
+    make_harness_with_size(app, 1540, 920)
 }
 
 /// Pure-Rust RFC 2083 PNG encoder using uncompressed zlib stored blocks so snapshots require
@@ -1073,6 +1073,11 @@ fn requests_table_50k_virtualization_detail_sheet_live_selection_and_export() {
     let bulk_h = make_harness(bulk_app);
     let render_elapsed = t0.elapsed();
     assert_frame_non_blank(bulk_h.snapshot());
+    let materialized_rows = bulk_h.all(Role::Row).len();
+    assert!(
+        materialized_rows > 0 && materialized_rows < 120,
+        "50,000-row virtual list must remain strictly virtualized inside horizontal scroll (materialized {materialized_rows} rows)"
+    );
     assert!(
         render_elapsed.as_secs() < 5,
         "50k-row virtual table took too long: {render_elapsed:?}"
@@ -1180,7 +1185,7 @@ fn default_system_theme_falls_back_to_light_and_tracks_live_os_appearance() {
     // Start without manually calling ctx.set_themes/set_appearance so frame 0 proves
     // App::ui()'s pending_theme_sync installs both slots + Appearance::System cleanly.
     let setup = Setup::new()
-        .size(1360, 860)
+        .size(1540, 920)
         .scale(1.0)
         .fonts(test_fonts_with_cjk());
     let mut h = Harness::with(setup, app);
@@ -3227,4 +3232,2000 @@ fn live_engine_background_update_and_reset_cache_in_headless_app() {
     if let Some(mut engine) = h.app.engine.take() {
         engine.shutdown();
     }
+}
+
+#[test]
+fn command_palette_fuzzy_search_keyboard_execution_and_tab_shortcut_guards() {
+    use cpui::{Key, Shortcut};
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+    let app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings {
+            theme: ThemeMode::Light,
+            unit_mode: UnitMode::Km,
+            default_time_range: TimeRangePreset::Last7d,
+            last_active_tab: ActiveTab::Overview,
+            ..Default::default()
+        },
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness(app);
+
+    // 1. Plain `2` / `1` outside text inputs or modals switches tabs and persists `last_active_tab`.
+    assert_eq!(h.app.active_tab, ActiveTab::Overview);
+    h.shortcut(Shortcut::new('2'));
+    h.frame();
+    assert_eq!(h.app.active_tab, ActiveTab::Requests);
+    assert_eq!(
+        load_settings_from(&settings_path).last_active_tab,
+        ActiveTab::Requests
+    );
+
+    h.shortcut(Shortcut::new('1'));
+    h.frame();
+    assert_eq!(h.app.active_tab, ActiveTab::Overview);
+    assert_eq!(
+        load_settings_from(&settings_path).last_active_tab,
+        ActiveTab::Overview
+    );
+
+    // 2. Focus global filter search box -> typing plain `2` and `1` inserts characters into
+    //    `search_query` and NEVER switches tabs!
+    let search_box = h.only(Role::TextInput);
+    h.click_at(search_box.center());
+    h.frame();
+    h.shortcut(Shortcut::new('2'));
+    h.shortcut(Shortcut::new('1'));
+    h.frame();
+    assert_eq!(h.app.filter.search_query, "21");
+    assert_eq!(
+        h.app.active_tab,
+        ActiveTab::Overview,
+        "typing 1/2 inside focused filter search input must never switch tabs"
+    );
+
+    // ⌘2 / Ctrl+2 still switches tabs even while a text input has focus.
+    h.shortcut(Shortcut::command('2'));
+    h.frame();
+    assert_eq!(h.app.active_tab, ActiveTab::Requests);
+    h.shortcut(Shortcut::command('1'));
+    h.frame();
+    assert_eq!(h.app.active_tab, ActiveTab::Overview);
+
+    // Clear search query before opening Command Palette
+    h.app.filter.search_query.clear();
+    h.app.rebuild_view_slice();
+    h.frame();
+
+    // 3. Press ⌘K / Ctrl+K -> opens Command Palette and focuses its search box.
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    assert!(h.find(Role::TextInput, "命令搜索").is_some());
+
+    // Typing plain `2` inside Command Palette search box types into palette query, NOT tab switch!
+    h.shortcut(Shortcut::new('2'));
+    h.frame();
+    assert_eq!(h.app.command_palette.query, "2");
+    assert_eq!(
+        h.app.active_tab,
+        ActiveTab::Overview,
+        "typing 2 inside Command Palette search input must not trigger plain tab switch"
+    );
+
+    // Esc dismisses the palette without executing any command
+    h.key(Key::Escape);
+    h.frame();
+    assert!(h.find(Role::TextInput, "命令搜索").is_none());
+    assert_eq!(h.app.active_tab, ActiveTab::Overview);
+
+    // 4. Open ⌘K, fuzzy-search `请求追踪`, press Enter -> switches to Requests and closes palette
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    h.type_text("请求追踪");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert!(h.find(Role::TextInput, "命令搜索").is_none());
+    assert_eq!(h.app.active_tab, ActiveTab::Requests);
+    assert_eq!(
+        load_settings_from(&settings_path).last_active_tab,
+        ActiveTab::Requests
+    );
+
+    // 5. Open ⌘K, fuzzy-search `时间范围`, navigate with Down/Up, verify selection changes, execute
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    h.type_text("时间范围");
+    h.frame();
+    assert_eq!(h.app.command_palette.selected_idx, 0); // 今日
+    h.key(Key::Down);
+    h.frame();
+    assert_eq!(h.app.command_palette.selected_idx, 1); // 24小时
+    h.key(Key::Down);
+    h.key(Key::Down);
+    h.key(Key::Down);
+    h.frame();
+    assert_eq!(h.app.command_palette.selected_idx, 4); // 30天
+    h.key(Key::Enter);
+    h.frame();
+    assert_eq!(h.app.filter.time_range, TimeRangePreset::Last30d);
+
+    // 6. Open ⌘K, filter dynamic model `Gemini Neon (XHigh)` -> executes FilterModel
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    h.type_text("Neon");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert_eq!(h.app.filter.model.as_deref(), Some("Gemini Neon (XHigh)"));
+
+    // 7. Open ⌘K, switch theme to Dark & unit to 万/亿 & reset filters
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    h.type_text("深色");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert_eq!(h.app.settings.theme, ThemeMode::Dark);
+    assert!(h.ctx.theme().is_dark());
+
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    h.type_text("万/亿");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert_eq!(h.app.settings.unit_mode, UnitMode::WanYi);
+
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    h.type_text("重置全部筛选");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert!(h.app.filter.model.is_none());
+
+    // 8. Open ⌘K, execute `打开设置` -> Settings sheet opens cleanly
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    h.type_text("打开设置");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert!(h.find(Role::Label, "自定义扫描目录").is_some());
+}
+
+#[test]
+fn sidebar_collapse_expand_persists_and_keeps_rail_controls_accessible() {
+    use cpui::Shortcut;
+    use token_trace::sidebar::{SIDEBAR_COLLAPSED_W, SIDEBAR_EXPANDED_W};
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    let app1 = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        AppSettings {
+            default_time_range: TimeRangePreset::Last30d,
+            ..Default::default()
+        },
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h1 = make_harness(app1);
+
+    // 1. Starts expanded: `数据源导航` & `收起侧边栏` button visible, workspace starts near 204px
+    assert!(!h1.app.settings.sidebar_collapsed);
+    assert!(h1.find(Role::Button, "收起侧边栏").is_some());
+    let expanded_catalog = h1.get(Role::Button, "支持列表 (1 / 25)").rect();
+    assert!(
+        expanded_catalog.x + expanded_catalog.w <= SIDEBAR_EXPANDED_W + 2.0
+            && expanded_catalog.w > 120.0,
+        "expanded sidebar catalog button should span expanded sidebar ({expanded_catalog:?})"
+    );
+
+    // 2. Click `收起侧边栏` -> collapses smoothly (snaps under motion=0) & persists to settings.json
+    h1.click(Role::Button, "收起侧边栏");
+    let settle_out = h1.frame();
+    assert!(
+        !settle_out.repaint,
+        "collapsed sidebar under motion=0 must settle with zero idle redraws"
+    );
+    assert!(h1.app.settings.sidebar_collapsed);
+    assert!(load_settings_from(&settings_path).sidebar_collapsed);
+    assert!(h1.find(Role::Button, "展开侧边栏").is_some());
+    assert!(h1.find(Role::Button, "收起侧边栏").is_none());
+
+    let rail_catalog = h1.get(Role::Button, "支持列表 (1 / 25)").rect();
+    assert!(
+        rail_catalog.x + rail_catalog.w <= SIDEBAR_COLLAPSED_W + 2.0,
+        "collapsed rail button must fit inside {SIDEBAR_COLLAPSED_W}px rail ({rail_catalog:?})"
+    );
+
+    // 3. Collapsed icon rail keeps all navigation sources & catalog interactive!
+    assert!(h1.find(Role::Button, "全部 Harness").is_some());
+    assert!(h1.find(Role::Button, "Google Antigravity").is_some());
+    assert!(h1.find(Role::Button, "Desktop (App)").is_some());
+    assert!(h1.find(Role::Button, "CLI 终端").is_some());
+
+    h1.click(Role::Button, "CLI 终端");
+    h1.frame();
+    assert_eq!(h1.app.filter.harness, Some(HarnessId::GoogleAntigravity));
+    assert_eq!(h1.app.filter.sub_source, Some(SubSource::Cli));
+
+    h1.click(Role::Button, "全部 Harness");
+    h1.frame();
+    assert_eq!(h1.app.filter.harness, None);
+    assert_eq!(h1.app.filter.sub_source, None);
+
+    h1.click(Role::Button, "支持列表 (1 / 25)");
+    h1.frame();
+    assert!(h1.find(Role::Label, "CLI 与终端 AI Harness (14)").is_some());
+    h1.click(Role::Button, "关闭");
+    h1.frame();
+    assert!(h1.find(Role::Label, "CLI 与终端 AI Harness (14)").is_none());
+
+    // 4. Relaunch with persisted settings.json -> restores collapsed icon-rail state!
+    let persisted = load_settings_from(&settings_path);
+    assert!(persisted.sidebar_collapsed);
+    let app2 = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        persisted,
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h2 = make_harness(app2);
+    assert!(h2.app.settings.sidebar_collapsed);
+    assert!(h2.find(Role::Button, "展开侧边栏").is_some());
+    assert_frame_non_blank(h2.snapshot());
+
+    // 5. Press ⌘B / Ctrl+B -> expands back to 204px & persists sidebar_collapsed = false!
+    h2.shortcut(Shortcut::command('b'));
+    h2.frame();
+    assert!(!h2.app.settings.sidebar_collapsed);
+    assert!(!load_settings_from(&settings_path).sidebar_collapsed);
+    assert!(h2.find(Role::Button, "收起侧边栏").is_some());
+    assert!(h2.find(Role::Link, "全部 Harness").is_some());
+}
+
+#[test]
+fn topbar_command_trigger_and_adaptive_filter_bar_at_1024x680_minimum_window() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use cpui::{Key, Shortcut};
+    use token_trace::{RegistrySource, ReleaseInfo, UpdateUiState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    let release = ReleaseInfo {
+        version: "0.2.0".to_string(),
+        package_name: "@token-trace/win32-x64".to_string(),
+        tarball_url: "http://127.0.0.1:9/pkg.tgz".to_string(),
+        integrity: format!("sha512-{}", BASE64_STANDARD.encode([0x22u8; 64])),
+        expected_sha512: [0x22u8; 64],
+        source: RegistrySource::Primary,
+    };
+
+    // Test both 1540x920 default and 1024x680 minimum window (with expanded sidebar + active update capsule)
+    for (width, height) in [(1540u32, 920u32), (1024u32, 680u32)] {
+        let mut app = TokenTraceApp::with_snapshot(
+            Arc::clone(&snap),
+            AppSettings {
+                default_time_range: TimeRangePreset::Last30d,
+                sidebar_collapsed: false,
+                ..Default::default()
+            },
+            settings_path.clone(),
+            Some(fixed_now().timestamp_millis()),
+        );
+        app.update_state = UpdateUiState::Available(release.clone());
+
+        let mut h = make_harness_with_size(app, width, height);
+        assert_frame_non_blank(h.snapshot());
+
+        // 1. Every visible titlebar button (including Command Palette trigger, update capsule,
+        //    theme button, and Settings) MUST lie strictly within [0, width].
+        let cmd_btn = h
+            .find(Role::Button, "命令面板")
+            .expect("titlebar Command Palette trigger must be visible");
+        let update_btn = h
+            .find(Role::Button, "有新版本 v0.2.0")
+            .expect("titlebar update capsule must be visible");
+        let theme_btn = h
+            .find(Role::Button, "跟随系统")
+            .expect("titlebar theme button must be visible");
+        let settings_btn = h
+            .find(Role::Button, "设置")
+            .expect("titlebar settings button must be visible");
+
+        for (label, el) in [
+            ("命令面板", &cmd_btn),
+            ("有新版本 v0.2.0", &update_btn),
+            ("跟随系统", &theme_btn),
+            ("设置", &settings_btn),
+        ] {
+            let r = el.rect();
+            assert!(
+                r.x >= 0.0 && r.x + r.w <= width as f32 + 0.01,
+                "titlebar button {label} overflowed {width}px window width: {r:?}"
+            );
+        }
+
+        // Also assert every top-row titlebar button (y < 46px) fits within `width`!
+        for btn in h.all(Role::Button) {
+            let r = btn.rect();
+            if r.y < 46.0 {
+                assert!(
+                    r.x >= 0.0 && r.x + r.w <= width as f32 + 0.01,
+                    "titlebar control {:?} overflowed {width}px width: {r:?}",
+                    btn.name()
+                );
+            }
+        }
+
+        // 2. Filter bar keyword search input MUST stay >= 140px wide even at 1024x680 expanded sidebar!
+        let search_input = h.only(Role::TextInput);
+        let search_rect = search_input.rect();
+        assert!(
+            search_rect.w >= 140.0,
+            "filter search input must be >= 140px wide at {width}x{height}, got {search_rect:?}"
+        );
+        assert!(
+            search_rect.x + search_rect.w <= width as f32 + 0.01,
+            "filter search input overflowed {width}px width: {search_rect:?}"
+        );
+
+        // Verify search input is focusable via Ctrl+F / ⌘F and accepts typing
+        h.shortcut(Shortcut::command('f'));
+        h.frame();
+        h.type_text("Neon");
+        h.frame();
+        assert_eq!(h.app.filter.search_query, "Neon");
+
+        // 3. Clicking the titlebar Command Palette trigger opens the Command Palette modal!
+        h.click(Role::Button, "命令面板");
+        h.frame();
+        assert!(h.find(Role::TextInput, "命令搜索").is_some());
+        h.key(Key::Escape);
+        h.frame();
+        assert!(h.find(Role::TextInput, "命令搜索").is_none());
+    }
+}
+
+#[test]
+fn requests_table_10_columns_unclipped_at_1540x920_and_lockstep_horizontal_scroll() {
+    use token_trace::requests::required_table_content_width;
+    use token_trace::sidebar::SIDEBAR_EXPANDED_W;
+    use token_trace_core::format_usd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let now_ms = fixed_now().timestamp_millis();
+
+    let mut sessions = HashMap::new();
+    sessions.insert(
+        "conv-wide-check".to_string(),
+        SessionMetadata {
+            conversation_id: "conv-wide-check".to_string(),
+            harness: Some(HarnessId::GoogleAntigravity),
+            sub_source: Some(SubSource::Desktop),
+            title: Some("星轨遥测 10 列零裁切与横向同步滚动验证会话".to_string()),
+            workspace_path: Some(r"E:\work\token-trace".to_string()),
+            git_branch: Some("main".to_string()),
+            source_path: "wide.db".to_string(),
+            ..Default::default()
+        },
+    );
+
+    // Buffered-tail row whose speed + TTFT renders `142.8 tok/s [尾]` + `· 1.95s`
+    // (1428 output tokens / 10_000ms total = 142.8 tok/s; streaming_ms = 200ms < 1500ms & < 6% of total)
+    let buffered_tail_req = RawRequestRecord {
+        event_id: "ev-tail-142".to_string(),
+        harness: HarnessId::GoogleAntigravity,
+        sub_source: SubSource::Desktop,
+        conversation_id: "conv-wide-check".to_string(),
+        execution_id: None,
+        provider_request_id: None,
+        provider_response_id: None,
+        gen_index: 0,
+        timestamp_ms: now_ms - 30_000,
+        scope: RequestScope::Subagent,
+        subagent_type: Some("research".to_string()),
+        cascade_id: Some("conv-wide-check".to_string()),
+        parent_cascade_id: None,
+        root_cascade_id: None,
+        fork_source_cascade_id: None,
+        requested_model: "Gemini Neon (XHigh)".to_string(),
+        model_enum: Some(1535),
+        response_model: Some("gemini-4-neon-control".to_string()),
+        response_model_full: None,
+        api_provider: Some("google-antigravity".to_string()),
+        service_tier: Some("priority".to_string()),
+        tokens: NormalizedTokenUsage::from_raw(45_000, 120_000, 0, 1_428, 728, 700, true),
+        timing: TimingMetrics {
+            ttft_ms: Some(1_950),
+            streaming_ms: Some(200),
+            total_duration_ms: Some(10_000),
+        },
+        context_window: None,
+        status: RequestStatus::Success,
+        retries: 0,
+        error: None,
+        retry_errors: vec![],
+        step_indices: vec![],
+        source_path: "wide.db".to_string(),
+        from_fallback: false,
+    };
+
+    let mut detected = HashSet::new();
+    detected.insert(HarnessId::GoogleAntigravity);
+    let snap = Arc::new(build_snapshot_with_tz(
+        vec![buffered_tail_req],
+        sessions,
+        &detected,
+        ScanStats::default(),
+        vec![],
+        &Local,
+    ));
+    let expected_cost_str = format_usd(snap.requests[0].estimated_cost_usd);
+
+    // (a) 1540x920 default window with expanded sidebar (204px): ALL 10 columns fit unclipped!
+    assert!(
+        required_table_content_width(&[]) <= 1540.0 - SIDEBAR_EXPANDED_W - 30.0,
+        "default 10-column required width must fit inside 1540x920 expanded-sidebar table viewport"
+    );
+    let app_wide = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        AppSettings {
+            default_time_range: TimeRangePreset::All,
+            last_active_tab: ActiveTab::Requests,
+            sidebar_collapsed: false,
+            ..Default::default()
+        },
+        settings_path.clone(),
+        Some(now_ms),
+    );
+    let mut h_wide = make_harness_with_size(app_wide, 1540, 920);
+    assert_frame_non_blank(h_wide.snapshot());
+
+    let col_names = [
+        "时间",
+        "会话",
+        "模型",
+        "状态",
+        "速度 / TTFT",
+        "未缓存输入",
+        "缓存读取",
+        "缓存命中率",
+        "输出(含思考)",
+        "预估费用",
+    ];
+    let table_right_limit = 1540.0 - 14.0;
+    let mut prev_right = SIDEBAR_EXPANDED_W;
+    for name in col_names {
+        let hdr = h_wide
+            .find(Role::ColumnHeader, name)
+            .unwrap_or_else(|| panic!("missing column header {name}"));
+        let r = hdr.rect();
+        assert!(
+            r.x >= prev_right - 0.5 && r.x + r.w <= table_right_limit + 0.5,
+            "column header {name} clipped or out of bounds at 1540x920: {r:?} (prev_right={prev_right}, limit={table_right_limit})"
+        );
+        prev_right = r.x + r.w;
+    }
+
+    // Verify `速度 / TTFT` displays `142.8 tok/s [尾]` + `· 1.95s` completely unclipped inside column!
+    let speed_hdr = h_wide.get(Role::ColumnHeader, "速度 / TTFT").rect();
+    let tps_lbl = h_wide
+        .find(Role::Label, "142.8 tok/s [尾]")
+        .expect("buffered tail speed text `142.8 tok/s [尾]` must render");
+    let ttft_lbl = h_wide
+        .find(Role::Label, "· 1.95s")
+        .expect("TTFT suffix `· 1.95s` must render");
+    assert!(
+        tps_lbl.rect().x >= speed_hdr.x - 1.0
+            && ttft_lbl.rect().x + ttft_lbl.rect().w <= speed_hdr.x + speed_hdr.w + 1.0,
+        "speed/TTFT cells must fit completely within `速度 / TTFT` column ({speed_hdr:?}, tps={:?}, ttft={:?})",
+        tps_lbl.rect(),
+        ttft_lbl.rect()
+    );
+    // Verify rightmost `预估费用` cell aligns strictly inside `预估费用` header and viewport!
+    let cost_hdr_wide = h_wide.get(Role::ColumnHeader, "预估费用").rect();
+    let cost_cell_wide = h_wide
+        .find(Role::Label, &expected_cost_str)
+        .expect("estimated cost cell must render");
+    assert!(
+        (cost_cell_wide.rect().right() - cost_hdr_wide.right()).abs() < 2.0
+            && cost_cell_wide.rect().right() <= table_right_limit,
+        "rightmost `预估费用` cell must align with header without clipping (hdr={cost_hdr_wide:?}, cell={:?})",
+        cost_cell_wide.rect()
+    );
+
+    // Drag `模型` column significantly wider at 1540x920 -> triggers horizontal overflow & scroll sync
+    let splitter = h_wide.get(Role::Splitter, "模型").center();
+    h_wide.drag_at(splitter, (splitter.0 + 260.0, splitter.1));
+    h_wide.frame();
+    let cost_hdr_overflow = h_wide.get(Role::ColumnHeader, "预估费用").rect();
+    assert!(
+        cost_hdr_overflow.right() > table_right_limit,
+        "widening `模型` by 260px should push `预估费用` past viewport ({cost_hdr_overflow:?})"
+    );
+    h_wide.scroll_at((800.0, 320.0), 400.0, 0.0);
+    h_wide.frame();
+    let cost_hdr_panned = h_wide.get(Role::ColumnHeader, "预估费用").rect();
+    let cost_cell_panned = h_wide.get(Role::Label, &expected_cost_str).rect();
+    assert!(
+        cost_hdr_panned.right() <= table_right_limit + 1.0,
+        "horizontal scroll must reveal `预估费用` after widening column ({cost_hdr_panned:?})"
+    );
+    assert!(
+        (cost_cell_panned.right() - cost_hdr_panned.right()).abs() < 2.0,
+        "header and virtualized row must stay horizontally aligned after panning (hdr={cost_hdr_panned:?}, cell={cost_cell_panned:?})"
+    );
+
+    // (b) 1024x680 narrow window with expanded sidebar: horizontal scroll brings `输出(含思考)` and
+    //     `预估费用` cleanly into view in exact lockstep, and `预估费用` is clickable to sort!
+    let app_narrow = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        AppSettings {
+            default_time_range: TimeRangePreset::All,
+            last_active_tab: ActiveTab::Requests,
+            sidebar_collapsed: false,
+            ..Default::default()
+        },
+        settings_path,
+        Some(now_ms),
+    );
+    let mut h_narrow = make_harness_with_size(app_narrow, 1024, 680);
+    assert_frame_non_blank(h_narrow.snapshot());
+
+    let time_before = h_narrow.get(Role::ColumnHeader, "时间").rect();
+    let cost_before = h_narrow.get(Role::ColumnHeader, "预估费用").rect();
+    assert!(
+        cost_before.right() > 1024.0,
+        "at 1024x680 with expanded sidebar, `预估费用` should start beyond right viewport edge ({cost_before:?})"
+    );
+
+    // Scroll horizontally right across the table container
+    h_narrow.scroll_at((600.0, 320.0), 600.0, 0.0);
+    h_narrow.frame();
+
+    let time_after = h_narrow.get(Role::ColumnHeader, "时间").rect();
+    let out_after = h_narrow.get(Role::ColumnHeader, "输出(含思考)").rect();
+    let cost_after = h_narrow.get(Role::ColumnHeader, "预估费用").rect();
+    let cost_cell_narrow = h_narrow.get(Role::Label, &expected_cost_str).rect();
+    assert!(
+        time_after.x < time_before.x - 100.0,
+        "sticky header must pan left on horizontal scroll ({time_before:?} -> {time_after:?})"
+    );
+    assert!(
+        out_after.x >= SIDEBAR_EXPANDED_W && out_after.right() <= 1024.0,
+        "`输出(含思考)` must scroll cleanly into view at 1024x680 ({out_after:?})"
+    );
+    assert!(
+        cost_after.x >= SIDEBAR_EXPANDED_W && cost_after.right() <= 1024.0,
+        "`预估费用` must scroll cleanly into view at 1024x680 ({cost_after:?})"
+    );
+    assert!(
+        (cost_cell_narrow.right() - cost_after.right()).abs() < 2.0,
+        "virtualized row cell and sticky header must remain strictly aligned at 1024x680 (hdr={cost_after:?}, cell={cost_cell_narrow:?})"
+    );
+
+    // Click the scrolled-into-view `预估费用` header -> triggers sort without opening detail sheet!
+    h_narrow.click(Role::ColumnHeader, "预估费用");
+    h_narrow.frame();
+    assert_eq!(h_narrow.app.sort.column, SortColumn::EstimatedCost);
+    assert!(h_narrow.find(Role::Label, "Token 精确明细").is_none());
+}
+
+#[test]
+fn overview_sparkline_hover_zero_layout_shift_and_token_composition_bidirectional_hover() {
+    use token_trace_core::{format_comma_u64, format_compact_count};
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+    let app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings {
+            theme: ThemeMode::Dark,
+            unit_mode: UnitMode::Km,
+            default_time_range: TimeRangePreset::Last30d,
+            ..Default::default()
+        },
+        settings_path,
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness(app);
+    assert!(
+        !h.frame().repaint,
+        "idle overview must settle with zero repaint"
+    );
+
+    // Record baseline layout rects for zero-layout-shift verification
+    let token_section_before = h.get(Role::Label, "Token 构成与缓存效率").rect();
+    let token_bar_before = h.get(Role::Image, "Token 构成比例条").rect();
+    let trend_chart_before = h.get(Role::Image, "时序趋势图").rect();
+
+    // 1. Hover across all 4 KPI 32-bucket sparklines: pixels must update with ZERO height shift
+    for aria in [
+        "请求次数微型趋势图",
+        "累计 Token 微型趋势图",
+        "生成速度微型趋势图",
+        "预估费用微型趋势图",
+    ] {
+        let sp = h
+            .find(Role::Image, aria)
+            .unwrap_or_else(|| panic!("missing KPI sparkline {aria}"));
+        let sp_rect = sp.rect();
+        let baseline_pixels = h.snapshot().pixels.clone();
+
+        h.move_to((sp_rect.x + sp_rect.w * 0.45, sp_rect.y + sp_rect.h * 0.5));
+        let hover_out = h.frame();
+        assert!(
+            !hover_out.repaint,
+            "sparkline hover under motion=0 must settle cleanly ({aria})"
+        );
+
+        let changed = h
+            .snapshot()
+            .pixels
+            .iter()
+            .zip(baseline_pixels.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed > 30,
+            "hovering KPI sparkline {aria} should visibly draw tracking crosshair & preview (changed={changed})"
+        );
+
+        // Card height and downstream layout must not shift by even 0.01px!
+        let sp_after = h.get(Role::Image, aria).rect();
+        let token_section_after = h.get(Role::Label, "Token 构成与缓存效率").rect();
+        assert!((sp_after.h - sp_rect.h).abs() < 0.01);
+        assert!((token_section_after.y - token_section_before.y).abs() < 0.01);
+
+        h.leave();
+        h.frame();
+    }
+
+    // 2. Hover the stacked Token Composition bar -> focuses segment, shows exact comma + compact + % readout
+    let comp = h.app.view.overview.token_composition;
+    let ratios = comp.ratios();
+    let expected_cache_readout = format!(
+        "缓存读取 · {} ({}) · {:.1}%",
+        format_comma_u64(comp.cache_read),
+        format_compact_count(comp.cache_read, UnitMode::Km),
+        ratios[0] * 100.0
+    );
+    // Cache read is the leftmost largest segment in our fixture
+    h.move_to((
+        token_bar_before.x + token_bar_before.w * 0.15,
+        token_bar_before.y + token_bar_before.h * 0.5,
+    ));
+    let bar_hover_out = h.frame();
+    assert!(!bar_hover_out.repaint);
+    assert_eq!(h.app.hovered_token_segment, Some(0));
+    assert!(
+        h.find(Role::Label, &expected_cache_readout).is_some(),
+        "expected exact Token Composition hover readout `{expected_cache_readout}`"
+    );
+
+    // Zero vertical layout shift on Token Composition hover
+    let trend_after_bar = h.get(Role::Image, "时序趋势图").rect();
+    assert!((trend_after_bar.y - trend_chart_before.y).abs() < 0.01);
+
+    // 3. Hover the `思考 Token` legend item -> bidirectional sync highlights segment 2 & updates readout
+    let thinking_lbl = h.get(Role::Label, "思考 Token").center();
+    let expected_thinking_readout = format!(
+        "思考 Token · {} ({}) · {:.1}%",
+        format_comma_u64(comp.thinking),
+        format_compact_count(comp.thinking, UnitMode::Km),
+        ratios[2] * 100.0
+    );
+    h.move_to(thinking_lbl);
+    let legend_hover_out = h.frame();
+    assert!(!legend_hover_out.repaint);
+    assert_eq!(h.app.hovered_token_segment, Some(2));
+    assert!(
+        h.find(Role::Label, &expected_thinking_readout).is_some(),
+        "expected bidirectional legend hover readout `{expected_thinking_readout}`"
+    );
+
+    h.leave();
+    let settle = h.frame();
+    assert!(!settle.repaint);
+    assert_eq!(h.app.hovered_token_segment, None);
+}
+
+#[test]
+fn overview_anomaly_pulse_bar_jumps_with_tab_persistence_and_shows_healthy_badge_when_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    // Part A: Rich dataset with all 4 anomaly kinds present
+    let app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings {
+            theme: ThemeMode::Dark,
+            unit_mode: UnitMode::Km,
+            default_time_range: TimeRangePreset::Last30d,
+            last_active_tab: ActiveTab::Overview,
+            ..Default::default()
+        },
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness(app);
+    let ov = h.app.view.overview.clone();
+    assert!(ov.error_or_retry_count > 0);
+    assert!(ov.cache_anomaly_count > 0);
+    assert!(ov.routing_change_count > 0);
+    assert!(ov.buffered_tail_count > 0);
+
+    let err_btn = format!("错误/重试 {}", ov.error_or_retry_count);
+    let cache_btn = format!("缓存异常 {}", ov.cache_anomaly_count);
+    let route_btn = format!("路由异动 {}", ov.routing_change_count);
+    let tail_btn = format!("尾部刷出 {}", ov.buffered_tail_count);
+
+    assert!(h.find(Role::Button, &err_btn).is_some());
+    assert!(h.find(Role::Button, &cache_btn).is_some());
+    assert!(h.find(Role::Button, &route_btn).is_some());
+    assert!(h.find(Role::Button, &tail_btn).is_some());
+    assert!(h.find(Role::Label, "遥测链路健康 · 无异常告警").is_none());
+
+    // Click `尾部刷出 <N>` -> jumps to Request Trace, applies BufferedTail scope + chip, persists tab!
+    h.click(Role::Button, &tail_btn);
+    h.frame();
+    assert_eq!(h.app.active_tab, ActiveTab::Requests);
+    assert_eq!(h.app.filter.scope, ScopeFilter::BufferedTail);
+    assert!(h.find(Role::Label, "范围: 尾部刷出").is_some());
+    assert_eq!(h.app.view.filtered_indices.len(), ov.buffered_tail_count);
+    assert_eq!(
+        load_settings_from(&settings_path).last_active_tab,
+        ActiveTab::Requests
+    );
+
+    // Return to Overview, reset scope, click `缓存异常 <N>` -> jumps with CacheAnomaly scope
+    h.app.filter.scope = ScopeFilter::All;
+    h.app.set_active_tab(ActiveTab::Overview);
+    h.app.rebuild_view_slice();
+    h.frame();
+    h.click(Role::Button, &cache_btn);
+    h.frame();
+    assert_eq!(h.app.active_tab, ActiveTab::Requests);
+    assert_eq!(h.app.filter.scope, ScopeFilter::CacheAnomaly);
+    assert!(h.find(Role::Label, "范围: 缓存异常").is_some());
+
+    // Part B: Zero-anomaly clean dataset -> shows calm green health badge & zero warning buttons
+    let now_ms = fixed_now().timestamp_millis();
+    let clean_raw = vec![RawRequestRecord {
+        event_id: "ev-clean-1".to_string(),
+        harness: HarnessId::GoogleAntigravity,
+        sub_source: SubSource::Desktop,
+        conversation_id: "conv-clean".to_string(),
+        execution_id: None,
+        provider_request_id: None,
+        provider_response_id: None,
+        gen_index: 0,
+        timestamp_ms: now_ms - 60_000,
+        scope: RequestScope::Primary,
+        subagent_type: None,
+        cascade_id: Some("conv-clean".to_string()),
+        parent_cascade_id: None,
+        root_cascade_id: None,
+        fork_source_cascade_id: None,
+        requested_model: "Gemini Neon (XHigh)".to_string(),
+        model_enum: Some(1535),
+        response_model: Some("gemini-4-neon".to_string()),
+        response_model_full: None,
+        api_provider: Some("google-antigravity".to_string()),
+        service_tier: Some("standard".to_string()),
+        tokens: NormalizedTokenUsage::from_raw(2_000, 18_000, 0, 800, 300, 500, true),
+        timing: TimingMetrics {
+            ttft_ms: Some(500),
+            streaming_ms: Some(6_000),
+            total_duration_ms: Some(6_500),
+        },
+        context_window: None,
+        status: RequestStatus::Success,
+        retries: 0,
+        error: None,
+        retry_errors: vec![],
+        step_indices: vec![],
+        source_path: "clean.db".to_string(),
+        from_fallback: false,
+    }];
+    let mut detected = HashSet::new();
+    detected.insert(HarnessId::GoogleAntigravity);
+    let clean_snap = Arc::new(build_snapshot_with_tz(
+        clean_raw,
+        HashMap::new(),
+        &detected,
+        ScanStats::default(),
+        vec![],
+        &Local,
+    ));
+    let clean_app = TokenTraceApp::with_snapshot(
+        clean_snap,
+        AppSettings {
+            default_time_range: TimeRangePreset::All,
+            last_active_tab: ActiveTab::Overview,
+            ..Default::default()
+        },
+        dir.path().join("clean_settings.json"),
+        Some(now_ms),
+    );
+    let h_clean = make_harness(clean_app);
+    assert_eq!(h_clean.app.view.overview.error_or_retry_count, 0);
+    assert_eq!(h_clean.app.view.overview.cache_anomaly_count, 0);
+    assert_eq!(h_clean.app.view.overview.routing_change_count, 0);
+    assert_eq!(h_clean.app.view.overview.buffered_tail_count, 0);
+    assert!(
+        h_clean
+            .find(Role::Label, "遥测链路健康 · 无异常告警")
+            .is_some(),
+        "clean slice must show steady green health badge"
+    );
+    assert!(h_clean.find(Role::Button, "错误/重试 0").is_none());
+    assert!(h_clean.find(Role::Button, "缓存异常 0").is_none());
+    assert!(h_clean.find(Role::Button, "路由异动 0").is_none());
+    assert!(h_clean.find(Role::Button, "尾部刷出 0").is_none());
+}
+
+#[test]
+fn overview_heatmap_vitals_model_health_dual_drilldown_and_project_micro_heatmap_hover() {
+    use token_trace::ChartMetric;
+    use token_trace::charts::compute_heatmap_vitals;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+    let app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings {
+            theme: ThemeMode::Dark,
+            unit_mode: UnitMode::Km,
+            default_time_range: TimeRangePreset::Last30d,
+            last_active_tab: ActiveTab::Overview,
+            ..Default::default()
+        },
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness(app);
+
+    // 1. Verify Heatmap header vitals (`活跃天数`, `连续活跃`, `单日峰值`) & 5-step `少`/`多` legend
+    let expected_vitals = compute_heatmap_vitals(
+        &h.app.view.overview.heatmap_371,
+        ChartMetric::Tokens,
+        UnitMode::Km,
+    );
+    assert!(expected_vitals.active_days > 0);
+    assert!(
+        h.find(
+            Role::Label,
+            &format!("活跃天数: {} 天", expected_vitals.active_days)
+        )
+        .is_some(),
+        "heatmap header must display computed 活跃天数 MetricPill"
+    );
+    assert!(
+        h.find(
+            Role::Label,
+            &format!(
+                "连续活跃: {} 天 / 最长 {} 天",
+                expected_vitals.current_streak, expected_vitals.max_streak
+            )
+        )
+        .is_some(),
+        "heatmap header must display computed 连续活跃 MetricPill"
+    );
+    assert!(
+        h.find(
+            Role::Label,
+            &format!("单日峰值: {}", expected_vitals.peak_day_label)
+        )
+        .is_some(),
+        "heatmap header must display computed 单日峰值 MetricPill"
+    );
+    assert!(h.find(Role::Label, "少").is_some());
+    assert!(h.find(Role::Label, "多").is_some());
+
+    // Hovering the Trend Chart activates moving-average + crosshair tooltip and settles cleanly
+    let trend_rect = h.get(Role::Image, "时序趋势图").rect();
+    let trend_before = h.snapshot().pixels.clone();
+    h.move_to((trend_rect.x + trend_rect.w * 0.5, trend_rect.y + 80.0));
+    let trend_out = h.frame();
+    assert!(!trend_out.repaint);
+    assert!(h.app.hovered_trend_idx.is_some());
+    let trend_changed = h
+        .snapshot()
+        .pixels
+        .iter()
+        .zip(trend_before.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(trend_changed > 80);
+    h.leave();
+    h.frame();
+
+    // 2. Scroll down to Model Health Timeline -> hover slice & click for dual-dimension drill-down
+    h.scroll_at((760.0, 500.0), 0.0, 620.0);
+    h.frame();
+    let health_row = h.app.view.overview.model_health[0].clone();
+    let active_slice_idx = health_row
+        .slice_details
+        .iter()
+        .position(|s| s.total_requests > 0)
+        .expect("fixture top model must have at least one populated health slice");
+    let expected_slice = health_row.slice_details[active_slice_idx];
+    let health_aria = format!("{} 健康度时间轴", health_row.model);
+    let strip_rect = h
+        .find(Role::Image, &health_aria)
+        .unwrap_or_else(|| panic!("missing health strip {health_aria}"))
+        .rect();
+
+    // Compute exact X coordinate of `active_slice_idx` inside the 32-slice strip
+    let gap = 2.5_f32;
+    let cell_w = ((strip_rect.w - gap * 31.0) / 32.0).max(2.0);
+    let slice_cx = strip_rect.x + active_slice_idx as f32 * (cell_w + gap) + cell_w * 0.5;
+    let slice_cy = strip_rect.y + strip_rect.h * 0.5;
+
+    h.move_to((slice_cx, slice_cy));
+    let health_hover_out = h.frame();
+    assert!(!health_hover_out.repaint);
+    assert_eq!(h.app.hovered_health_cell, Some((0, active_slice_idx)));
+    assert!(
+        !h.all(Role::Tooltip).is_empty(),
+        "hovering a 32-slice Model Health cell must display a floating tooltip"
+    );
+
+    // Click slice -> applies BOTH `filter.model` and `filter.time_slice`!
+    h.click_at((slice_cx, slice_cy));
+    h.frame();
+    assert_eq!(
+        h.app.filter.model.as_deref(),
+        Some(health_row.model.as_str())
+    );
+    let applied_ts = h
+        .app
+        .filter
+        .time_slice
+        .as_ref()
+        .expect("clicking a Model Health slice must apply TimeSliceFilter");
+    assert_eq!(applied_ts.start_ms, expected_slice.start_ms);
+    assert_eq!(applied_ts.end_ms, expected_slice.end_ms);
+    assert_eq!(
+        h.app.view.filtered_indices.len() as u32,
+        expected_slice.total_requests,
+        "dual model+slice filter must match exact slice request count"
+    );
+
+    // Clear filters for Project micro-heatmap + Breakdown Table checks
+    h.app.filter.reset_non_time_filters();
+    h.app.rebuild_view_slice();
+    h.frame();
+
+    // 3. Scroll to Project/Workspace distribution -> hover 28-bucket micro-heatmap strip
+    h.scroll_at((760.0, 500.0), 0.0, 480.0);
+    h.frame();
+    let top_project = h.app.view.overview.project_usages[0].project_label.clone();
+    let micro_aria = format!("{top_project} 活跃度微缩条");
+    let micro_rect = h
+        .find(Role::Image, &micro_aria)
+        .unwrap_or_else(|| panic!("missing project micro-heatmap {micro_aria}"))
+        .rect();
+    h.move_to((
+        micro_rect.x + micro_rect.w * 0.5,
+        micro_rect.y + micro_rect.h * 0.5,
+    ));
+    let proj_hover_out = h.frame();
+    assert!(!proj_hover_out.repaint);
+    assert!(
+        h.app
+            .hovered_project_bucket
+            .is_some_and(|(r, b)| r == 0 && b < 28),
+        "hovering project 28-bucket micro-heatmap must record hovered bucket, got {:?}",
+        h.app.hovered_project_bucket
+    );
+    assert!(
+        !h.all(Role::Tooltip).is_empty(),
+        "hovering project 28-bucket micro-heatmap must show floating slice tooltip"
+    );
+    h.leave();
+    h.frame();
+
+    // 4. Scroll to Model Statistics Breakdown Table -> verify MicroBars, variant expand pill,
+    //    tree-guided `↳ responseModel` rows, and click-to-drill-down persistence!
+    h.scroll_at((760.0, 500.0), 0.0, 600.0);
+    h.frame();
+    assert!(
+        h.find(Role::Meter, "Gemini Neon (XHigh) Token 份额")
+            .is_some(),
+        "breakdown table must render inline Token share MicroBar"
+    );
+    assert!(
+        h.find(Role::Meter, "Gemini Neon (XHigh) 缓存命中率")
+            .is_some(),
+        "breakdown table must render inline cache hit rate MicroBar"
+    );
+
+    // Click variant expand pill `Gemini Neon (XHigh) · 2 变体` -> reveals `↳ gemini-4-neon-control`
+    h.click(Role::Button, "Gemini Neon (XHigh) · 2 变体");
+    h.frame();
+    let child_el = h
+        .find(Role::Label, "↳ gemini-4-neon-control")
+        .expect("clicking variant pill must reveal ↳ gemini-4-neon-control child row");
+    h.click_at(child_el.center());
+    h.frame();
+    assert_eq!(h.app.active_tab, ActiveTab::Requests);
+    assert_eq!(h.app.filter.model.as_deref(), Some("Gemini Neon (XHigh)"));
+    assert_eq!(
+        h.app.filter.response_model.as_deref(),
+        Some("gemini-4-neon-control")
+    );
+    assert_eq!(
+        load_settings_from(&settings_path).last_active_tab,
+        ActiveTab::Requests
+    );
+}
+
+#[test]
+fn overview_responsive_layout_zero_overflow_at_1024x680_narrow_window() {
+    use token_trace::sidebar::SIDEBAR_EXPANDED_W;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    for theme_mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let app = TokenTraceApp::with_snapshot(
+            Arc::clone(&snap),
+            AppSettings {
+                theme: theme_mode,
+                unit_mode: UnitMode::Km,
+                default_time_range: TimeRangePreset::Last30d,
+                last_active_tab: ActiveTab::Overview,
+                sidebar_collapsed: false,
+                ..Default::default()
+            },
+            settings_path.clone(),
+            Some(fixed_now().timestamp_millis()),
+        );
+        let mut h = make_harness_with_size(app, 1024, 680);
+        assert_frame_non_blank(h.snapshot());
+        assert!(
+            !h.frame().repaint,
+            "narrow 1024x680 overview must settle cleanly ({theme_mode:?})"
+        );
+
+        // At 1024x680 with expanded sidebar (204px), KPI matrix degrades to 2x2 grid with zero overflow
+        let kpi1 = h.get(Role::Label, "请求次数").rect();
+        let kpi2 = h.get(Role::Label, "累计 Token").rect();
+        let kpi3 = h.get(Role::Label, "生成速度 & TTFT").rect();
+        let kpi4 = h.get(Role::Label, "预估等效费用").rect();
+
+        assert!(
+            (kpi1.y - kpi2.y).abs() < 2.0
+                && kpi3.y > kpi1.y + 40.0
+                && (kpi3.y - kpi4.y).abs() < 2.0,
+            "KPI cards must wrap cleanly into 2x2 grid at 1024x680 ({kpi1:?}, {kpi2:?}, {kpi3:?}, {kpi4:?})"
+        );
+
+        for (name, r) in [
+            ("请求次数", kpi1),
+            ("累计 Token", kpi2),
+            ("生成速度 & TTFT", kpi3),
+            ("预估等效费用", kpi4),
+        ] {
+            assert!(
+                r.x >= SIDEBAR_EXPANDED_W && r.right() <= 1024.0 + 0.5,
+                "KPI label {name} overflowed 1024px viewport: {r:?}"
+            );
+        }
+
+        // Scroll to bottom and verify Model Breakdown Table 8 headers all fit <= 1024px!
+        h.scroll_at((600.0, 420.0), 0.0, 1800.0);
+        h.frame();
+        for col in [
+            "模型",
+            "请求数",
+            "总 Token",
+            "缓存命中率",
+            "预估费用",
+            "平均 TTFT",
+            "平均速度",
+            "峰值速度",
+        ] {
+            let r = h
+                .find(Role::Label, col)
+                .unwrap_or_else(|| panic!("missing breakdown column header {col} at 1024x680"))
+                .rect();
+            assert!(
+                r.x >= SIDEBAR_EXPANDED_W && r.right() <= 1024.0 + 0.5,
+                "breakdown table header `{col}` overflowed 1024px viewport: {r:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn requests_workbench_toolbar_density_persisted_widths_and_inline_micro_bars() {
+    use token_trace::TableDensity;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let now_ms = fixed_now().timestamp_millis();
+
+    let mut sessions = HashMap::new();
+    sessions.insert(
+        "conv-wb".to_string(),
+        SessionMetadata {
+            conversation_id: "conv-wb".to_string(),
+            harness: Some(HarnessId::GoogleAntigravity),
+            sub_source: Some(SubSource::Desktop),
+            title: Some("请求工作台微条与密度回归会话".to_string()),
+            workspace_path: Some(r"E:\work\token-trace".to_string()),
+            git_branch: Some("main".to_string()),
+            source_path: "wb.db".to_string(),
+            ..Default::default()
+        },
+    );
+
+    let raws = vec![
+        // Row 2: Matched row with NO cache_hit_rate (0 input) and 0 output -> no micro-bars!
+        RawRequestRecord {
+            event_id: "ev-wb-empty".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-wb".to_string(),
+            execution_id: None,
+            provider_request_id: None,
+            provider_response_id: None,
+            gen_index: 0,
+            timestamp_ms: now_ms - 180_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-wb".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Carbon (High)".to_string(),
+            model_enum: Some(1427),
+            response_model: Some("gemini-4-carbon".to_string()),
+            response_model_full: None,
+            api_provider: None,
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(0, 0, 0, 0, 0, 0, true),
+            timing: TimingMetrics::default(),
+            context_window: None,
+            status: RequestStatus::Canceled,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: "wb.db".to_string(),
+            from_fallback: false,
+        },
+        // Row 1: Matched row WITH cache_hit_rate and thinking/output -> both inline 2px micro-bars!
+        RawRequestRecord {
+            event_id: "ev-wb-matched".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-wb".to_string(),
+            execution_id: None,
+            provider_request_id: None,
+            provider_response_id: None,
+            gen_index: 1,
+            timestamp_ms: now_ms - 120_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-wb".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Helium (XHigh)".to_string(),
+            model_enum: Some(1559),
+            response_model: Some("gemini-4-helium".to_string()),
+            response_model_full: None,
+            api_provider: None,
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(2_000, 18_000, 0, 100, 80, 20, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(520),
+                streaming_ms: Some(1_800),
+                total_duration_ms: Some(2_320),
+            },
+            context_window: None,
+            status: RequestStatus::Success,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: "wb.db".to_string(),
+            from_fallback: false,
+        },
+        // Row 0: Variant row -> 2 lines taller than Matched in both densities!
+        RawRequestRecord {
+            event_id: "ev-wb-variant".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-wb".to_string(),
+            execution_id: None,
+            provider_request_id: None,
+            provider_response_id: None,
+            gen_index: 2,
+            timestamp_ms: now_ms - 60_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-wb".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Neon (XHigh)".to_string(),
+            model_enum: Some(1535),
+            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model_full: None,
+            api_provider: None,
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(1_500, 12_500, 0, 240, 120, 120, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(410),
+                streaming_ms: Some(1_900),
+                total_duration_ms: Some(2_310),
+            },
+            context_window: None,
+            status: RequestStatus::Success,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: "wb.db".to_string(),
+            from_fallback: false,
+        },
+    ];
+
+    let mut detected = HashSet::new();
+    detected.insert(HarnessId::GoogleAntigravity);
+    let snap = Arc::new(build_snapshot_with_tz(
+        raws,
+        sessions,
+        &detected,
+        ScanStats::default(),
+        vec![],
+        &Local,
+    ));
+
+    let app = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        AppSettings {
+            theme: ThemeMode::Light,
+            default_time_range: TimeRangePreset::All,
+            last_active_tab: ActiveTab::Requests,
+            ..Default::default()
+        },
+        settings_path.clone(),
+        Some(now_ms),
+    );
+    let mut h = make_harness(app);
+
+    // 1. Verify orbital toolbar MetricPills & density toggle
+    assert!(h.find(Role::Label, "请求数: 3").is_some());
+    assert!(h.find(Role::RadioButton, "紧凑").is_some());
+    assert!(h.find(Role::RadioButton, "舒适").is_some());
+    assert!(h.find(Role::Button, "重置列宽").is_some());
+
+    // 2. Verify row-unique inline 2px MicroBars appear on populated rows and omit on zero rows
+    let cache_meter = h
+        .find(Role::Meter, "ev-wb-matched 缓存命中率")
+        .expect("populated cache hit rate row must render inline 2px MicroBar");
+    assert!((cache_meter.rect().h - 2.0).abs() < 0.5);
+    let out_meter = h
+        .find(Role::Meter, "ev-wb-matched 输出构成")
+        .expect("populated output row must render inline 2px MicroBar");
+    assert!((out_meter.rect().h - 2.0).abs() < 0.5);
+    assert!(
+        h.find(Role::Meter, "ev-wb-empty 缓存命中率").is_none(),
+        "row without cache_hit_rate must omit cache micro-bar"
+    );
+    assert!(
+        h.find(Role::Meter, "ev-wb-empty 输出构成").is_none(),
+        "row with output_tokens == 0 must omit output micro-bar"
+    );
+
+    // 3. Compact density: Matched row WITH micro-bars has exact same height as Matched row WITHOUT
+    //    micro-bars, strictly shorter than Variant row, and purple `80` remains intact!
+    let rows_compact = h.all(Role::Row);
+    assert_eq!(rows_compact.len(), 3);
+    let compact_variant_h = rows_compact[0].rect().h;
+    let compact_matched_h = rows_compact[1].rect().h;
+    let compact_empty_h = rows_compact[2].rect().h;
+    assert!(
+        (compact_matched_h - compact_empty_h).abs() < 1.5,
+        "inline 2px MicroBars must not increase Matched row height in Compact ({compact_matched_h} vs {compact_empty_h})"
+    );
+    assert!(
+        compact_matched_h < compact_variant_h,
+        "Compact Matched row ({compact_matched_h}) must stay shorter than Variant row ({compact_variant_h})"
+    );
+    let think_80 = h
+        .all(Role::Label)
+        .into_iter()
+        .find(|el| {
+            el.name() == Some("80")
+                && el.rect().y >= rows_compact[1].rect().y - 1.0
+                && el.rect().bottom() <= rows_compact[1].rect().bottom() + 1.0
+        })
+        .expect("thinking count 80 must render in matched row");
+    assert!(rect_has_purple_thinking_pixels(
+        h.snapshot(),
+        think_80.rect()
+    ));
+
+    // 4. Switch to `舒适` (Comfortable) density -> rows get taller, invariant still holds, persists!
+    h.click(Role::RadioButton, "舒适");
+    h.frame();
+    assert_eq!(
+        h.app.settings.request_table_density,
+        TableDensity::Comfortable
+    );
+    assert_eq!(
+        load_settings_from(&settings_path).request_table_density,
+        TableDensity::Comfortable
+    );
+
+    let rows_comfort = h.all(Role::Row);
+    let comfort_variant_h = rows_comfort[0].rect().h;
+    let comfort_matched_h = rows_comfort[1].rect().h;
+    let comfort_empty_h = rows_comfort[2].rect().h;
+    assert!(
+        comfort_matched_h > compact_matched_h + 4.0,
+        "Comfortable rows ({comfort_matched_h}) must be taller than Compact rows ({compact_matched_h})"
+    );
+    assert!(
+        (comfort_matched_h - comfort_empty_h).abs() < 1.5,
+        "inline 2px MicroBars must not increase Matched row height in Comfortable ({comfort_matched_h} vs {comfort_empty_h})"
+    );
+    assert!(
+        comfort_matched_h < comfort_variant_h,
+        "Comfortable Matched row ({comfort_matched_h}) must stay shorter than Variant row ({comfort_variant_h})"
+    );
+
+    // 5. Drag `模型` splitter wider -> persists custom column width to settings.json -> survives relaunch!
+    let model_w_default = h.get(Role::ColumnHeader, "模型").rect().w;
+    let splitter = h.get(Role::Splitter, "模型").center();
+    h.drag_at(splitter, (splitter.0 + 70.0, splitter.1));
+    h.frame();
+    let persisted_after_drag = load_settings_from(&settings_path);
+    let saved_model_w = persisted_after_drag
+        .request_column_widths
+        .as_ref()
+        .and_then(|v| v.get(2))
+        .and_then(|&w| w)
+        .expect("dragging column splitter must persist custom width to settings.json");
+    assert!(f32::from(saved_model_w) > model_w_default + 40.0);
+
+    // Relaunch with persisted settings.json -> restores Comfortable density + custom `模型` column width!
+    let relaunched = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        load_settings_from(&settings_path),
+        settings_path.clone(),
+        Some(now_ms),
+    );
+    let mut h2 = make_harness(relaunched);
+    assert_eq!(
+        h2.app.settings.request_table_density,
+        TableDensity::Comfortable
+    );
+    assert!(
+        h2.get(Role::ColumnHeader, "模型").rect().w > model_w_default + 40.0,
+        "relaunched app must restore persisted custom column width"
+    );
+    assert!(
+        h2.all(Role::Row)[1].rect().h > compact_matched_h + 4.0,
+        "relaunched app must restore Comfortable row density"
+    );
+
+    // 6. Click `重置列宽` -> restores default width and clears request_column_widths back to None!
+    h2.click(Role::Button, "重置列宽");
+    h2.frame();
+    assert!(!h2.app.has_custom_column_widths());
+    assert_eq!(
+        load_settings_from(&settings_path).request_column_widths,
+        None
+    );
+    assert!(
+        (h2.get(Role::ColumnHeader, "模型").rect().w - model_w_default).abs() < 2.0,
+        "resetting column widths must restore default `模型` column width"
+    );
+}
+
+#[test]
+fn requests_row_right_click_context_menu_actions_and_conditional_parent_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    let app = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        AppSettings {
+            default_time_range: TimeRangePreset::Last30d,
+            last_active_tab: ActiveTab::Requests,
+            ..Default::default()
+        },
+        settings_path,
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness(app);
+
+    // Locate a Primary row (`ev-compaction-01` is top row 0) and the Subagent row (`ev-sub-buffered`, row 1)
+    let primary_row_idx = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-compaction-01")
+        .expect("ev-compaction-01 must exist");
+    let subagent_row_idx = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-sub-buffered")
+        .expect("ev-sub-buffered must exist");
+
+    // 1. Secondary-click Primary/Compaction row (no parent session):
+    //    `过滤父会话` MUST be hidden while all other 5 forensic items appear!
+    let primary_center = h.all(Role::Row)[primary_row_idx].center();
+    h.secondary_click_at(primary_center);
+    h.frame();
+    assert_eq!(
+        h.app.selected_event_id.as_deref(),
+        Some("ev-compaction-01"),
+        "right-clicking a row must anchor selection on that row"
+    );
+    assert!(
+        h.find(Role::Label, "Token 精确明细").is_none(),
+        "right-clicking alone must not open detail sheet"
+    );
+    assert!(h.find(Role::MenuItem, "查看请求详情").is_some());
+    assert!(h.find(Role::MenuItem, "仅看此会话").is_some());
+    assert!(
+        h.find(Role::MenuItem, "过滤父会话").is_none(),
+        "non-subagent row without parent cascade must omit `过滤父会话`"
+    );
+    assert!(h.find(Role::MenuItem, "按此模型筛选").is_some());
+    assert!(h.find(Role::MenuItem, "复制 Event ID").is_some());
+    assert!(h.find(Role::MenuItem, "复制完整 JSON").is_some());
+
+    // Choose `复制 Event ID` -> writes exact event_id to clipboard!
+    let copy_id_out = h.click(Role::MenuItem, "复制 Event ID");
+    assert_eq!(copy_id_out.clipboard.as_deref(), Some("ev-compaction-01"));
+    h.frame();
+
+    // 2. Secondary-click Subagent row (`ev-sub-buffered`) -> `过滤父会话` MUST appear!
+    let sub_center = h.all(Role::Row)[subagent_row_idx].center();
+    h.secondary_click_at(sub_center);
+    h.frame();
+    assert_eq!(h.app.selected_event_id.as_deref(), Some("ev-sub-buffered"));
+    assert!(
+        h.find(Role::MenuItem, "过滤父会话").is_some(),
+        "subagent row with parent_cascade_id must expose `过滤父会话`"
+    );
+
+    // Choose `复制完整 JSON` -> writes valid JSON containing `ev-sub-buffered`!
+    let copy_json_out = h.click(Role::MenuItem, "复制完整 JSON");
+    let copied_json = copy_json_out
+        .clipboard
+        .as_deref()
+        .expect("复制完整 JSON must populate clipboard");
+    let parsed: serde_json::Value =
+        serde_json::from_str(copied_json).expect("copied JSON must be valid JSON");
+    assert_eq!(parsed[0]["event_id"].as_str(), Some("ev-sub-buffered"));
+    h.frame();
+
+    // 3. Choose `查看请求详情` -> opens Request Detail Inspector for `ev-sub-buffered`!
+    let sub_center2 = h.all(Role::Row)[subagent_row_idx].center();
+    h.secondary_click_at(sub_center2);
+    h.frame();
+    h.click(Role::MenuItem, "查看请求详情");
+    h.frame();
+    assert!(
+        h.find(Role::Label, "Token 精确明细").is_some(),
+        "`查看请求详情` menu item must open Request Detail sheet"
+    );
+    h.key(cpui::Key::Escape);
+    h.frame();
+    assert!(
+        h.find(Role::Label, "Token 精确明细").is_none(),
+        "request-detail sheet must close on Escape"
+    );
+
+    // 4. Choose `过滤父会话` -> filters to parent `conv-main-1`!
+    let sub_center3 = h.all(Role::Row)[subagent_row_idx].center();
+    h.secondary_click_at(sub_center3);
+    h.frame();
+    h.click(Role::MenuItem, "过滤父会话");
+    h.frame();
+    assert_eq!(h.app.filter.conversation_id.as_deref(), Some("conv-main-1"));
+    assert!(!h.app.view.filtered_indices.is_empty());
+
+    // Reset filters, then verify `仅看此会话` and `按此模型筛选`!
+    h.app.filter.reset_non_time_filters();
+    h.app.rebuild_view_slice();
+    h.frame();
+
+    let sub_idx_again = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-sub-buffered")
+        .unwrap();
+    let sub_center4 = h.all(Role::Row)[sub_idx_again].center();
+    h.secondary_click_at(sub_center4);
+    h.frame();
+    h.click(Role::MenuItem, "仅看此会话");
+    h.frame();
+    assert_eq!(h.app.filter.conversation_id.as_deref(), Some("conv-sub-1"));
+
+    h.app.filter.reset_non_time_filters();
+    h.app.rebuild_view_slice();
+    h.frame();
+
+    let sub_idx_model = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-sub-buffered")
+        .unwrap();
+    let sub_center5 = h.all(Role::Row)[sub_idx_model].center();
+    h.secondary_click_at(sub_center5);
+    h.frame();
+    h.click(Role::MenuItem, "按此模型筛选");
+    h.frame();
+    assert_eq!(h.app.filter.model.as_deref(), Some("Gemini Helium (High)"));
+    assert_eq!(h.app.filter.response_model, None);
+}
+
+#[test]
+fn detail_sheet_timing_waterfall_context_micro_bars_and_bracket_keyboard_stepping() {
+    use cpui::{Key, Shortcut};
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    let app = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        AppSettings {
+            default_time_range: TimeRangePreset::Last30d,
+            last_active_tab: ActiveTab::Requests,
+            ..Default::default()
+        },
+        settings_path,
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness(app);
+
+    // Select `ev-sub-buffered` (row 1: has Context Window categories AND Buffered Tail Flush timing!)
+    let sub_idx = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-sub-buffered")
+        .expect("ev-sub-buffered must exist");
+    h.app.select_row(Some(sub_idx));
+    h.app.pending_open_dialog = Some("request-detail");
+    h.frame();
+    h.frame();
+
+    // 1. Verify `[` / `]` ShortcutPills alongside exact `"上一条"` / `"下一条"` buttons
+    assert!(h.find(Role::Button, "上一条").is_some());
+    assert!(h.find(Role::Button, "下一条").is_some());
+    assert!(
+        h.all(Role::Label).iter().any(|el| el.name() == Some("[")),
+        "detail inspector header must display `[` ShortcutPill"
+    );
+    assert!(
+        h.all(Role::Label).iter().any(|el| el.name() == Some("]")),
+        "detail inspector header must display `]` ShortcutPill"
+    );
+
+    // 2. Verify Context Window overall + per-positive-category proportional MicroBars
+    assert!(
+        h.find(Role::Meter, "上下文窗口总占用率").is_some(),
+        "Context Window card must render overall utilization MicroBar"
+    );
+    assert!(
+        h.find(Role::Meter, "系统提示 占用占比").is_some(),
+        "positive context category must render proportional MicroBar"
+    );
+    assert!(
+        h.find(Role::Meter, "文件检索内容 占用占比").is_some(),
+        "positive context category must render proportional MicroBar"
+    );
+
+    // 3. Scroll down slightly if needed to locate TimingWaterfall, verify Role::Image & hover tooltip!
+    let wf = match h.find(Role::Image, "请求时延瀑布图") {
+        Some(el) => el,
+        None => {
+            h.scroll_at((1280.0, 480.0), 0.0, 240.0);
+            h.frame();
+            h.get(Role::Image, "请求时延瀑布图")
+        }
+    };
+    let wf_rect = wf.rect();
+    assert!(wf_rect.w > 260.0 && wf_rect.h >= 50.0);
+
+    // Hover trailing amber Buffered Tail Flush end of TimingWaterfall -> tooltip displays `尾部刷出`!
+    h.move_to((wf_rect.x + wf_rect.w - 6.0, wf_rect.y + 26.0));
+    let wf_hover_out = h.frame();
+    assert!(!wf_hover_out.repaint);
+    assert!(
+        !h.all(Role::Tooltip).is_empty(),
+        "hovering TimingWaterfall in detail sheet must show tooltip"
+    );
+    assert!(
+        h.all(Role::Label)
+            .iter()
+            .any(|el| el.name().is_some_and(|n| n.contains("尾部刷出"))),
+        "buffered-tail waterfall hover tooltip must describe 尾部刷出"
+    );
+    h.leave();
+    h.frame();
+
+    // 4. Press `]` to step to `下一条`, then `[` to step back to `上一条`, then `[` again to row 0!
+    let before_ev = h.app.selected_event_id.clone().unwrap();
+    h.shortcut(Shortcut::new(']'));
+    h.frame();
+    assert_eq!(h.app.selected_row, Some(sub_idx + 1));
+    assert_ne!(h.app.selected_event_id.as_deref(), Some(before_ev.as_str()));
+
+    h.shortcut(Shortcut::new('['));
+    h.frame();
+    assert_eq!(h.app.selected_row, Some(sub_idx));
+    assert_eq!(h.app.selected_event_id.as_deref(), Some(before_ev.as_str()));
+
+    // Stepping clamped at row 0: press `[` twice from row 1 -> stops at 0 without underflow!
+    h.shortcut(Shortcut::new('['));
+    h.frame();
+    assert_eq!(h.app.selected_row, Some(0));
+    h.shortcut(Shortcut::new('['));
+    h.frame();
+    assert_eq!(h.app.selected_row, Some(0));
+
+    // 5. While Command Palette (higher modal with focused search input) is open, `[` / `]` must
+    //    NOT step the underlying Request Detail sheet!
+    h.shortcut(Shortcut::command('k'));
+    h.frame();
+    assert!(h.find(Role::TextInput, "命令搜索").is_some());
+    h.shortcut(Shortcut::new(']'));
+    h.frame();
+    assert_eq!(
+        h.app.selected_row,
+        Some(0),
+        "`]` while Command Palette is open must not step underlying detail sheet"
+    );
+    h.key(Key::Escape);
+    h.frame();
+
+    // 6. Close Detail Inspector -> `[` / `]` outside detail sheet must not step rows unexpectedly!
+    h.key(Key::Escape);
+    h.frame();
+    assert!(h.find(Role::Label, "Token 精确明细").is_none());
+    h.shortcut(Shortcut::new(']'));
+    h.frame();
+    assert_eq!(
+        h.app.selected_row,
+        Some(0),
+        "`]` after closing Detail Inspector must not step selection"
+    );
+}
+
+#[test]
+fn harness_catalog_instant_search_and_settings_density_and_layout_reset() {
+    use token_trace::TableDensity;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    let app = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        AppSettings {
+            default_time_range: TimeRangePreset::Last30d,
+            last_active_tab: ActiveTab::Requests,
+            window_width: Some(1680),
+            window_height: Some(980),
+            window_maximized: true,
+            request_table_density: TableDensity::Compact,
+            request_column_widths: Some(vec![None, None, Some(288)]),
+            ..Default::default()
+        },
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness(app);
+
+    // 1. Open 25-Harness Support Catalog drawer -> verify status capsules & all 3 full groups
+    h.click(Role::Button, "支持列表 (1 / 25)");
+    h.frame();
+    assert!(h.find(Role::Label, "已支持 1").is_some());
+    assert!(h.find(Role::Label, "规划中 24").is_some());
+    assert!(h.find(Role::Label, "CLI 与终端 AI Harness (14)").is_some());
+    assert!(h.find(Role::Label, "AI IDE 与桌面客户端 (6)").is_some());
+    assert!(h.find(Role::Label, "IDE 扩展与插件 Harness (5)").is_some());
+
+    // Type vendor keyword `Anthropic` -> filters in real time to Claude Code only!
+    h.click(Role::TextInput, "搜索支持列表");
+    h.frame();
+    h.type_text("Anthropic");
+    h.frame();
+    assert_eq!(h.app.harness_catalog_query, "Anthropic");
+    assert!(h.find(Role::Label, "Claude Code").is_some());
+    assert!(h.find(Role::Label, "Cursor").is_none());
+    assert!(h.find(Role::Label, "Cline").is_none());
+    assert!(h.find(Role::Label, "匹配 1 / 25").is_some());
+
+    // Type host keyword `JetBrains` -> matches Continue & GitHub Copilot Extension!
+    h.app.harness_catalog_query = "JetBrains".to_string();
+    h.frame();
+    assert!(h.find(Role::Label, "Continue").is_some());
+    assert!(
+        h.find(Role::Label, "GitHub Copilot (VS Code / JetBrains)")
+            .is_some()
+    );
+    assert!(h.find(Role::Label, "Claude Code").is_none());
+
+    // Type unmatched query -> shows empty search feedback + `清空搜索` button -> clears & restores all 25!
+    h.app.harness_catalog_query = "no-such-harness-zzz".to_string();
+    h.frame();
+    assert!(h.find(Role::Label, "未找到匹配的 AI Harness").is_some());
+    h.click(Role::Button, "清空搜索");
+    h.frame();
+    assert!(h.app.harness_catalog_query.is_empty());
+    assert!(h.find(Role::Label, "CLI 与终端 AI Harness (14)").is_some());
+    assert!(h.find(Role::Label, "AI IDE 与桌面客户端 (6)").is_some());
+    assert!(h.find(Role::Label, "IDE 扩展与插件 Harness (5)").is_some());
+
+    h.click(Role::Button, "关闭");
+    h.frame();
+
+    // 2. Open Settings sheet -> switch `请求列表密度` to `舒适` and click `重置窗口与列宽布局`!
+    assert!(h.app.has_custom_column_widths());
+    let compact_row_h = h.all(Role::Row)[0].rect().h;
+
+    h.click(Role::Button, "设置");
+    h.frame();
+    assert!(h.find(Role::Label, "请求列表密度").is_some());
+    assert!(h.find(Role::Button, "重置窗口与列宽布局").is_some());
+
+    h.click(Role::RadioButton, "舒适");
+    h.frame();
+    assert_eq!(
+        h.app.settings.request_table_density,
+        TableDensity::Comfortable
+    );
+    assert_eq!(
+        load_settings_from(&settings_path).request_table_density,
+        TableDensity::Comfortable
+    );
+
+    h.click(Role::Button, "重置窗口与列宽布局");
+    h.frame();
+    assert!(!h.app.has_custom_column_widths());
+    let cleared = load_settings_from(&settings_path);
+    assert_eq!(cleared.window_width, None);
+    assert_eq!(cleared.window_height, None);
+    assert!(!cleared.window_maximized);
+    assert_eq!(cleared.request_column_widths, None);
+
+    h.click(Role::Button, "完成");
+    h.frame();
+
+    // Confirm underlying Request Trace immediately reflects Comfortable density!
+    let comfort_row_h = h.all(Role::Row)[0].rect().h;
+    assert!(
+        comfort_row_h > compact_row_h + 4.0,
+        "switching density in Settings must update Request Trace rows immediately ({compact_row_h} -> {comfort_row_h})"
+    );
+}
+
+#[test]
+fn orbital_empty_states_render_radar_hero_in_both_themes_and_settle_zero_motion() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+
+    for theme_mode in [ThemeMode::Light, ThemeMode::Dark] {
+        // State 1: Initial background indexing progress
+        {
+            let mut app = TokenTraceApp::new_indexing_headless(
+                EngineProgress {
+                    phase: IndexPhase::Parsing,
+                    total_sources: 100,
+                    processed_sources: 42,
+                    cached_sources: 30,
+                    parsed_sources: 12,
+                },
+                settings_path.clone(),
+            );
+            app.settings.theme = theme_mode;
+            let mut h = make_harness(app);
+            assert!(
+                !h.frame().repaint,
+                "State 1 indexing hero must settle with zero repaint under motion=0 ({theme_mode:?})"
+            );
+            assert!(h.find(Role::Image, "遥测索引星轨雷达图").is_some());
+            assert!(h.find(Role::Label, "正在索引本地遥测数据").is_some());
+            assert_frame_non_blank(h.snapshot());
+        }
+
+        // State 2: Active Harness not detected
+        {
+            let app = TokenTraceApp::with_snapshot(
+                Arc::new(AnalyticsSnapshot::default()),
+                AppSettings {
+                    theme: theme_mode,
+                    ..Default::default()
+                },
+                settings_path.clone(),
+                Some(fixed_now().timestamp_millis()),
+            );
+            let mut h = make_harness(app);
+            assert!(
+                !h.frame().repaint,
+                "State 2 undetected hero must settle with zero repaint under motion=0 ({theme_mode:?})"
+            );
+            assert!(h.find(Role::Image, "未检测到 Harness 星轨雷达图").is_some());
+            assert!(h.find(Role::Button, "配置自定义扫描目录").is_some());
+            assert_frame_non_blank(h.snapshot());
+        }
+
+        // State 3: Empty selected time range while historical records exist
+        {
+            let snap = build_rich_fixture_snapshot();
+            let future_ms = (fixed_now() + Duration::days(2)).timestamp_millis();
+            let app = TokenTraceApp::with_snapshot(
+                snap,
+                AppSettings {
+                    theme: theme_mode,
+                    default_time_range: TimeRangePreset::Today,
+                    ..Default::default()
+                },
+                settings_path.clone(),
+                Some(future_ms),
+            );
+            let mut h = make_harness(app);
+            assert!(
+                !h.frame().repaint,
+                "State 3 empty time-range hero must settle with zero repaint under motion=0 ({theme_mode:?})"
+            );
+            assert!(h.find(Role::Image, "空时间范围星轨雷达图").is_some());
+            assert!(h.find(Role::Button, "切换至近 30 天").is_some());
+            assert_frame_non_blank(h.snapshot());
+        }
+
+        // State 4: Zero matches for active filters
+        {
+            let snap = build_rich_fixture_snapshot();
+            let mut app = TokenTraceApp::with_snapshot(
+                snap,
+                AppSettings {
+                    theme: theme_mode,
+                    default_time_range: TimeRangePreset::All,
+                    ..Default::default()
+                },
+                settings_path.clone(),
+                Some(fixed_now().timestamp_millis()),
+            );
+            app.filter.search_query = "never-matches-000".to_string();
+            app.rebuild_view_slice();
+            let mut h = make_harness(app);
+            assert!(
+                !h.frame().repaint,
+                "State 4 empty filter hero must settle with zero repaint under motion=0 ({theme_mode:?})"
+            );
+            assert!(h.find(Role::Image, "筛选无匹配星轨雷达图").is_some());
+            assert!(h.find(Role::Button, "重置全部筛选").is_some());
+            assert_frame_non_blank(h.snapshot());
+        }
+
+        // Fallback State: Detected harness root with 0 LLM requests yet
+        {
+            let mut detected = HashSet::new();
+            detected.insert(HarnessId::GoogleAntigravity);
+            let detected_empty_snap = Arc::new(build_snapshot_with_tz(
+                vec![],
+                HashMap::new(),
+                &detected,
+                ScanStats::default(),
+                vec![],
+                &Local,
+            ));
+            let app = TokenTraceApp::with_snapshot(
+                detected_empty_snap,
+                AppSettings {
+                    theme: theme_mode,
+                    ..Default::default()
+                },
+                settings_path.clone(),
+                Some(fixed_now().timestamp_millis()),
+            );
+            let mut h = make_harness(app);
+            assert!(
+                !h.frame().repaint,
+                "Detected zero-request hero must settle with zero repaint under motion=0 ({theme_mode:?})"
+            );
+            assert!(h.find(Role::Image, "零请求目录星轨雷达图").is_some());
+            assert!(
+                h.find(Role::Label, "已检测到数据目录，但尚未记录到 LLM 请求")
+                    .is_some()
+            );
+            assert_frame_non_blank(h.snapshot());
+        }
+    }
+}
+
+#[test]
+fn icon_only_buttons_expose_chinese_tooltips_and_labels_across_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    // 1. Collapsed sidebar + narrow 1024x680 topbar: all icon-only controls expose Chinese labels
+    //    and non-empty Chinese tooltips upon resting hover!
+    let app = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        AppSettings {
+            default_time_range: TimeRangePreset::Last30d,
+            last_active_tab: ActiveTab::Requests,
+            sidebar_collapsed: true,
+            ..Default::default()
+        },
+        settings_path,
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h = make_harness_with_size(app, 1024, 680);
+
+    for name in [
+        "展开侧边栏",
+        "全部 Harness",
+        "Google Antigravity",
+        "支持列表 (1 / 25)",
+        "命令面板",
+        "刷新",
+        "导出 CSV",
+        "导出 JSON",
+    ] {
+        let btn = h.find(Role::Button, name).unwrap_or_else(|| {
+            panic!("expected icon-only button `{name}` to have accessible label")
+        });
+        h.move_to(btn.center());
+        h.advance(std::time::Duration::from_millis(700));
+        assert!(
+            !h.all(Role::Tooltip).is_empty(),
+            "hovering icon-only button `{name}` must show a non-empty Chinese tooltip"
+        );
+        h.leave();
+        h.frame();
+    }
+
+    // 2. Detail Inspector copy icon-only buttons also carry Chinese accessible labels & tooltips
+    h.app.select_row(Some(0));
+    h.app.pending_open_dialog = Some("request-detail");
+    h.frame();
+    h.frame();
+    h.scroll_at((780.0, 480.0), 0.0, 620.0);
+    h.frame();
+    let copy_btn = h
+        .find(Role::Button, "复制 Request Event ID")
+        .expect("detail sheet copy icon-only button must carry accessible label");
+    h.move_to(copy_btn.center());
+    h.advance(std::time::Duration::from_millis(700));
+    assert!(
+        !h.all(Role::Tooltip).is_empty(),
+        "hovering detail sheet copy icon-only button must show tooltip"
+    );
 }

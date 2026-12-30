@@ -1,12 +1,15 @@
 use chrono::{Local, TimeZone};
-use cpui::{IconName, Side, Sizing, Tone, Ui};
+use cpui::{IconName, Shortcut, Side, Sizing, Tone, Ui};
 use token_trace_core::{
     ContextCategoryUsage, RequestRecord, RequestScope, RequestStatus, SpeedMode, TokenComposition,
     export_requests_json, format_cache_hit_rate, format_comma_u64, format_duration_ms, format_tps,
     format_usd,
 };
 
-use crate::charts::{paint_share_bar, paint_token_composition_bar};
+use crate::charts::paint_token_composition_bar;
+use crate::components::{
+    COMMAND_PALETTE_DIALOG_ID, MicroBarExt, ShortcutPillExt, StatusCapsuleExt, TokenUiExt,
+};
 use crate::state::TokenTraceApp;
 use crate::theme::{TokenPalette, anomaly_tone, routing_tone};
 
@@ -43,53 +46,77 @@ pub fn render_request_detail_sheet(
             let can_next = selected_row.is_some_and(|i| i + 1 < total_rows);
             let json_payload = export_requests_json(&[req]).unwrap_or_default();
 
-            // Header action strip: Prev / Next + Copy ID + Copy JSON
-            ui.row()
-                .w_fill()
-                .pb(6)
-                .gap(6)
-                .items_center()
+            // Bracket keyboard stepping while Detail Inspector is open and no higher modal is active
+            let higher_modal_open = ui.is_dialog_open(COMMAND_PALETTE_DIALOG_ID)
+                || ui.is_dialog_open("settings")
+                || ui.is_dialog_open("harness-catalog")
+                || ui.is_dialog_open("auto-update");
+            if !higher_modal_open {
+                if can_prev && ui.shortcut_pressed(Shortcut::new('[')) {
+                    step_delta = -1;
+                } else if can_next && ui.shortcut_pressed(Shortcut::new(']')) {
+                    step_delta = 1;
+                }
+            }
+
+            // Header action strip: Prev [`[`] / Next [`]`] + Copy JSON
+            ui.telemetry_surface(palette)
+                .elevated()
+                .px(10.0)
+                .py(7.0)
+                .rounded(8.0)
                 .children(|ui| {
-                    ui.text(format!("第 {row_pos} / {total_rows} 条"))
-                        .text_sm()
-                        .muted()
-                        .tabular_nums(true);
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text(format!("第 {row_pos} / {total_rows} 条"))
+                            .text_sm()
+                            .muted()
+                            .tabular_nums(true);
 
-                    if ui
-                        .button("上一条")
-                        .outline()
-                        .small()
-                        .icon(IconName::ChevronUp)
-                        .disabled(!can_prev)
-                        .clicked()
-                    {
-                        step_delta = -1;
-                    }
-                    if ui
-                        .button("下一条")
-                        .outline()
-                        .small()
-                        .icon(IconName::ChevronDown)
-                        .disabled(!can_next)
-                        .clicked()
-                    {
-                        step_delta = 1;
-                    }
+                        ui.row().gap(3).items_center().children(|ui| {
+                            if ui
+                                .button("上一条")
+                                .outline()
+                                .small()
+                                .icon(IconName::ChevronUp)
+                                .disabled(!can_prev)
+                                .tooltip("上一条请求 ([)")
+                                .clicked()
+                            {
+                                step_delta = -1;
+                            }
+                            ui.shortcut_pill_text("[", palette).compact(true);
+                        });
 
-                    ui.spacer();
+                        ui.row().gap(3).items_center().children(|ui| {
+                            if ui
+                                .button("下一条")
+                                .outline()
+                                .small()
+                                .icon(IconName::ChevronDown)
+                                .disabled(!can_next)
+                                .tooltip("下一条请求 (])")
+                                .clicked()
+                            {
+                                step_delta = 1;
+                            }
+                            ui.shortcut_pill_text("]", palette).compact(true);
+                        });
 
-                    ui.row().gap(4).items_center().children(|ui| {
-                        if ui
-                            .button("复制 JSON")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .tooltip("复制完整请求 JSON 到剪贴板")
-                            .clicked()
-                        {
-                            ui.copy_text(&json_payload);
-                            ui.toast("已复制请求 JSON").success();
-                        }
+                        ui.spacer();
+
+                        ui.row().gap(4).items_center().children(|ui| {
+                            if ui
+                                .button("复制 JSON")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Copy)
+                                .tooltip("复制完整请求 JSON 到剪贴板")
+                                .clicked()
+                            {
+                                ui.copy_text(&json_payload);
+                                ui.toast("已复制请求 JSON").success();
+                            }
+                        });
                     });
                 });
 
@@ -130,11 +157,22 @@ pub fn render_request_detail_sheet(
                     );
                 });
 
-            ui.row().w_fill().pt(6).justify_end().children(|ui| {
-                if ui.button("关闭 (Esc)").outline().small().clicked() {
-                    close_sheet = true;
-                }
-            });
+            ui.row()
+                .w_fill()
+                .pt(6)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    if ui.button("关闭 (Esc)").outline().small().clicked() {
+                        close_sheet = true;
+                    }
+                    ui.spacer();
+                    ui.row().gap(5).items_center().children(|ui| {
+                        ui.shortcut_pill_text("[", palette).compact(true);
+                        ui.shortcut_pill_text("]", palette).compact(true);
+                        ui.text("快速切换请求").text_size(11.0).muted();
+                    });
+                });
         });
 
     if ui.dialog_dismissed("request-detail") {
@@ -175,13 +213,11 @@ fn render_summary_card(
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_else(|| "—".to_string());
 
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(10)
+    ui.telemetry_surface(palette)
+        .prism_bar()
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
         .children(|ui| {
             // Badges row
             ui.flow().w_fill().gap(6).children(|ui| {
@@ -304,22 +340,17 @@ fn render_token_breakdown_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &T
     let show_cache_rate =
         req.cache_hit_rate.is_some_and(|r| r.is_finite() && r > 0.0) || req.cache_anomaly.is_some();
 
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(10)
+    ui.telemetry_surface(palette)
+        .accent_bar(palette.prism_blue)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
         .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.text("Token 精确明细")
-                        .font_semibold()
-                        .text_color(palette.text_primary);
+            ui.section_header("Token 精确明细", palette)
+                .icon(IconName::Layers)
+                .icon_color(palette.prism_blue)
+                .title_size(13.5)
+                .actions(|ui| {
                     if show_cache_rate {
                         let rate_color = palette.cache_rate_color(req.cache_hit_rate);
                         ui.text(format!(
@@ -443,24 +474,18 @@ fn render_context_window_card(
     } else {
         palette.accent
     };
-    let track = palette.health_idle;
 
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(10)
+    ui.telemetry_surface(palette)
+        .accent_bar(palette.prism_cyan)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
         .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.text("上下文窗口占用 (Context Window)")
-                        .font_semibold()
-                        .text_color(palette.text_primary);
+            ui.section_header("上下文窗口占用 (Context Window)", palette)
+                .icon(IconName::Cpu)
+                .icon_color(palette.prism_cyan)
+                .title_size(13.5)
+                .actions(|ui| {
                     ui.text(format!(
                         "{} / {} ({})",
                         format_comma_u64(cw.used_tokens),
@@ -474,14 +499,16 @@ fn render_context_window_card(
                     .tabular_nums(true);
                 });
 
-            ui.canvas(Sizing::FILL, 8)
-                .pointer_events_none()
-                .paint(|p| paint_share_bar(p, ratio, bar_color, track));
+            ui.micro_bar(ratio as f32, bar_color, palette.surface_sunken)
+                .w_fill()
+                .h(7.0)
+                .rounded(3.5)
+                .aria_label("上下文窗口总占用率");
 
             if has_positive_categories {
-                ui.column().w_fill().pt(2).gap(4).children(|ui| {
+                ui.column().w_fill().pt(2).gap(5).children(|ui| {
                     for cat in &cw.categories {
-                        render_context_category(ui, cat, 0, palette);
+                        render_context_category(ui, cat, cw.used_tokens, 0, palette);
                     }
                 });
             }
@@ -491,6 +518,7 @@ fn render_context_window_card(
 fn render_context_category(
     ui: &mut Ui<'_>,
     cat: &ContextCategoryUsage,
+    used_total: u64,
     depth: usize,
     palette: &TokenPalette,
 ) {
@@ -502,6 +530,7 @@ fn render_context_category(
     ui.row()
         .w_fill()
         .pl(indent)
+        .gap(8)
         .justify_between()
         .items_center()
         .children(|ui| {
@@ -512,17 +541,32 @@ fn render_context_category(
                 } else {
                     palette.text_muted
                 })
+                .w_fill()
                 .truncate();
             if cat.tokens > 0 {
-                ui.text(format_comma_u64(cat.tokens))
-                    .text_size(11.5)
-                    .mono()
-                    .text_color(palette.text_primary)
-                    .tabular_nums(true);
+                let denom = used_total.max(cat.tokens).max(1);
+                let share = (cat.tokens as f64 / denom as f64).clamp(0.0, 1.0) as f32;
+                let fill = if depth == 0 {
+                    palette.prism_cyan
+                } else {
+                    palette.accent
+                };
+                ui.row().gap(8).items_center().children(|ui| {
+                    ui.micro_bar(share, fill, palette.surface_sunken)
+                        .w(52.0)
+                        .h(4.0)
+                        .rounded(2.0)
+                        .aria_label(format!("{} 占用占比", cat.label));
+                    ui.text(format_comma_u64(cat.tokens))
+                        .text_size(11.5)
+                        .mono()
+                        .text_color(palette.text_primary)
+                        .tabular_nums(true);
+                });
             }
         });
     for child in &cat.children {
-        render_context_category(ui, child, depth + 1, palette);
+        render_context_category(ui, child, used_total, depth + 1, palette);
     }
 }
 
@@ -560,30 +604,39 @@ fn render_timing_forensics_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &
         SpeedMode::None => "无有效样本",
     };
 
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(10)
+    let accent_color = if speed.buffered_tail {
+        palette.warning
+    } else {
+        palette.prism_violet
+    };
+
+    ui.telemetry_surface(palette)
+        .accent_bar(accent_color)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
         .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.text("时延与吞吐量诊断")
-                        .font_semibold()
-                        .text_color(palette.text_primary);
+            ui.section_header("时延与吞吐量诊断", palette)
+                .icon(IconName::Clock)
+                .icon_color(accent_color)
+                .title_size(13.5)
+                .actions(|ui| {
                     if speed.mode != SpeedMode::None || speed.buffered_tail {
-                        ui.badge(mode_label).tone(if speed.buffered_tail {
-                            Tone::Warning
-                        } else {
-                            Tone::Neutral
-                        });
+                        ui.status_capsule(
+                            mode_label,
+                            if speed.buffered_tail {
+                                palette.warning
+                            } else {
+                                palette.text_secondary
+                            },
+                        )
+                        .compact(true)
+                        .dot(speed.buffered_tail);
                     }
                 });
+
+            // Proportional TTFT vs Streaming waterfall (automatically omits when all timings are 0)
+            ui.timing_waterfall(timing, speed, palette);
 
             if speed.buffered_tail {
                 ui.row()
@@ -620,6 +673,7 @@ fn render_mini_stat(ui: &mut Ui<'_>, label: &str, value: &str, palette: &TokenPa
         .p(8)
         .gap(3)
         .bg(palette.surface_elevated)
+        .border(1, palette.border_subtle)
         .rounded(6)
         .children(|ui| {
             ui.text(label).text_size(10.5).muted().truncate();
@@ -634,17 +688,17 @@ fn render_mini_stat(ui: &mut Ui<'_>, label: &str, value: &str, palette: &TokenPa
 }
 
 fn render_diagnostics_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &TokenPalette) {
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(10)
+    ui.telemetry_surface(palette)
+        .accent_bar(palette.warning)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
         .children(|ui| {
-            ui.text("异常与路由诊断")
-                .font_semibold()
-                .text_color(palette.text_primary);
+            ui.section_header("异常与路由诊断", palette)
+                .icon(IconName::Alert)
+                .icon_color(palette.warning)
+                .title_size(13.5)
+                .show();
 
             if let Some(ref anomaly) = req.cache_anomaly {
                 let tone = anomaly_tone(anomaly.kind);
@@ -764,22 +818,17 @@ fn render_provenance_card(
         || req.raw.root_cascade_id.is_some()
         || req.raw.scope == RequestScope::Subagent;
 
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(10)
+    ui.telemetry_surface(palette)
+        .accent_bar(palette.prism_pink)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
         .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.text("会话与工作区溯源")
-                        .font_semibold()
-                        .text_color(palette.text_primary);
+            ui.section_header("会话与工作区溯源", palette)
+                .icon(IconName::GitBranch)
+                .icon_color(palette.prism_pink)
+                .title_size(13.5)
+                .actions(|ui| {
                     if ui.button("过滤该会话").ghost().small().clicked() {
                         *filter_this_session = true;
                     }
@@ -919,6 +968,7 @@ fn render_kv_copy_row(
                 .ghost()
                 .small()
                 .tooltip(format!("复制 {label}"))
+                .aria_label(format!("复制 {label}"))
                 .clicked()
             {
                 ui.copy_text(value);

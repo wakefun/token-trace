@@ -1,6 +1,6 @@
 {
   "name": "@token-trace/win32-x64",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "description": "Platform binary distribution package for Token Trace (Windows x64)",
   "license": "Apache-2.0",
   "repository": {

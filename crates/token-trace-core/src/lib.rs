@@ -41,7 +41,8 @@ pub use models_norm::{
 pub use pricing::{CostEstimate, ModelPricingRate, estimate_cost, lookup_pricing};
 pub use snapshot::{
     AnalyticsSnapshot, HarnessStatsSummary, HealthSliceStatus, HeatmapCell, KpiSparklines,
-    ModelBreakdownRow, ModelHealthRow, ModelShareRow, ModelVariantRow, OverviewAggregates,
-    ProjectUsageRow, ScanStats, TokenComposition, TrendBucket, ViewSlice, build_snapshot,
-    build_snapshot_with_tz, evaluate_view_slice, evaluate_view_slice_with_tz,
+    ModelBreakdownRow, ModelHealthRow, ModelHealthSlice, ModelShareRow, ModelVariantRow,
+    OverviewAggregates, ProjectUsageRow, ScanStats, TokenComposition, TrendBucket, ViewSlice,
+    build_snapshot, build_snapshot_with_tz, evaluate_view_slice, evaluate_view_slice_with_tz,
+    slice_time_bounds,
 };

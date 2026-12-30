@@ -9,7 +9,7 @@ use token_trace::{
     format_version_line, has_cli_invocation_args, install_desktop_app, parse_cli_args,
     run_verify_local, uninstall_desktop_app, window_icon_bitmap,
 };
-use token_trace_engine::ResolvedTheme;
+use token_trace_engine::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, ResolvedTheme};
 
 fn main() {
     // Always attempt silent cleanup of any sibling `<current_exe>.old` left by a prior in-use swap.
@@ -96,13 +96,16 @@ fn write_stderr_line(text: &str) {
 fn launch_gui() {
     let app = TokenTraceApp::new_desktop();
     let initial_appearance = appearance_for_mode(app.settings.theme);
+    let (initial_w, initial_h) = app.settings.resolved_window_size(None);
+    let initial_maximized = app.settings.window_maximized;
 
     let options = Options::new("Token Trace — 本地 AI 算力遥测与 Token 消耗分析器")
         .app_id("dev.tokentrace.app")
         .icon(window_icon_bitmap())
-        .size(1380, 880)
-        .min_size(1024, 680)
+        .size(initial_w, initial_h)
+        .min_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         .centered()
+        .maximized(initial_maximized)
         .integrated_title_bar(true)
         .locale(Locale::zh_cn())
         .appearance(initial_appearance)

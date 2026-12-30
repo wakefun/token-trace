@@ -3,6 +3,7 @@
 pub mod app;
 pub mod charts;
 pub mod cli;
+pub mod components;
 pub mod desktop_install;
 pub mod detail_sheet;
 pub mod empty_states;
@@ -26,6 +27,17 @@ pub use cli::{
     CliAction, CliParseError, format_help_text, format_version_line, has_cli_invocation_args,
     is_macos_launchservices_arg, parse_cli_args,
 };
+pub use components::{
+    COMMAND_PALETTE_DIALOG_ID, CommandPalette, CommandPaletteState, MetricPill, MetricPillExt,
+    MicroBar, MicroBarExt, MicroBarSegment, PaletteAction, PaletteCommand, SectionHeader,
+    ShortcutPill, ShortcutPillExt, Sparkline, SparklineExt, SparklinePreview, SparklineValueKind,
+    StatusCapsule, StatusCapsuleExt, TelemetrySurface, TimingPhaseKind, TimingWaterfall,
+    TimingWaterfallExt, TimingWaterfallModel, TimingWaterfallSegment, TokenUiExt,
+    compute_timing_waterfall, format_local_slice_window, format_platform_shortcut_for,
+    format_shortcut_label, format_sparkline_value, format_timing_waterfall_tooltip,
+    hovered_sparkline_bucket, render_command_palette, sparkline_bucket_at_x,
+    sparkline_bucket_preview, timing_waterfall_segment_at_x,
+};
 pub use desktop_install::{
     InstallOptions, InstallOutcome, InstallPaths, UninstallOutcome,
     canonical_installed_desktop_path, cleanup_current_exe_old, cleanup_old_executable_for,
@@ -39,7 +51,7 @@ pub use desktop_install::{
 #[cfg(windows)]
 pub use desktop_install::{install_windows_with_paths, uninstall_windows_with_paths};
 pub use icon::{brand_icon_bitmap, icon_png_bytes, window_icon_bitmap};
-pub use state::{ActiveTab, ChartMetric, SidebarNav, TokenTraceApp};
+pub use state::{ActiveTab, ChartMetric, SidebarNav, TableDensity, TokenTraceApp};
 pub use theme::{TokenPalette, appearance_for_mode, build_app_fonts, build_cpui_theme};
 pub use updater::{
     AUTO_UPDATE_COOLDOWN_MS, ApplyUpdateOutcome, MAX_EXTRACTED_BYTES, MAX_TARBALL_BYTES,

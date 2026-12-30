@@ -1,6 +1,6 @@
 {
   "name": "@token-trace/app",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "description": "Local-first, zero-intrusion AI Harness request tracer and token analytics desktop tool",
   "keywords": [
     "token-trace",
@@ -35,12 +35,12 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@token-trace/win32-x64": "0.3.1",
-    "@token-trace/win32-arm64": "0.3.1",
-    "@token-trace/darwin-arm64": "0.3.1",
-    "@token-trace/darwin-x64": "0.3.1",
-    "@token-trace/linux-x64": "0.3.1",
-    "@token-trace/linux-arm64": "0.3.1"
+    "@token-trace/win32-x64": "0.5.0",
+    "@token-trace/win32-arm64": "0.5.0",
+    "@token-trace/darwin-arm64": "0.5.0",
+    "@token-trace/darwin-x64": "0.5.0",
+    "@token-trace/linux-x64": "0.5.0",
+    "@token-trace/linux-arm64": "0.5.0"
   },
   "publishConfig": {
     "access": "public"
