@@ -3,3 +3,4 @@ npm/**/*.js text eol=lf
 npm/**/*.mjs text eol=lf
 scripts/**/*.js text eol=lf
 scripts/**/*.mjs text eol=lf
+scripts/** linguist-detectable=false
