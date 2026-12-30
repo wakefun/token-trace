@@ -775,33 +775,70 @@ jobs:
           is_version_published() {
             local pkg="$1"
             local ver="$2"
-            local out err rc stdout_val stderr_val
-            out="$(mktemp)"
-            err="$(mktemp)"
+            local mode="${3:-strict}"
+            local encoded_pkg="${pkg/\//%2f}"
+            local url="${REGISTRY}/${encoded_pkg}/${ver}?cb=$(date +%s%N)"
+            local body_file err_file http_code curl_rc body_text err_text
+            body_file="$(mktemp)"
+            err_file="$(mktemp)"
             set +e
-            npm view "${pkg}@${ver}" version --registry "${REGISTRY}" >"${out}" 2>"${err}"
-            rc=$?
+            http_code="$(curl -sS -o "${body_file}" -w "%{http_code}" \
+              --connect-timeout 10 \
+              --max-time 20 \
+              -H "Accept: application/json" \
+              -H "Cache-Control: no-cache, no-store, max-age=0" \
+              -H "Pragma: no-cache" \
+              "${url}" 2>"${err_file}")"
+            curl_rc=$?
             set -e
-            stdout_val="$(tr -d '[:space:]' < "${out}")"
-            stderr_val="$(cat "${err}")"
-            rm -f "${out}" "${err}"
+            err_text="$(cat "${err_file}")"
+            rm -f "${err_file}"
 
-            if [[ "${rc}" -eq 0 ]]; then
-              if [[ "${stdout_val}" == "${ver}" ]]; then
-                return 0
-              elif [[ -z "${stdout_val}" ]]; then
+            if [[ "${curl_rc}" -ne 0 ]]; then
+              rm -f "${body_file}"
+              if [[ "${mode}" == "poll" ]]; then
+                echo "::warning::Transient curl error checking ${pkg}@${ver} (exit ${curl_rc}): ${err_text}"
                 return 1
-              else
-                echo "::error::Unexpected npm view output for ${pkg}@${ver}: '${stdout_val}'"
-                exit 1
               fi
+              echo "::error::Registry query curl failed for ${pkg}@${ver} (exit ${curl_rc}): ${err_text}"
+              exit 1
             fi
 
-            if [[ "${stderr_val}" == *"E404"* || "${stderr_val}" == *"404 Not Found"* || "${stderr_val}" == *"No match found for version"* ]]; then
+            if [[ "${http_code}" == "200" ]]; then
+              local parsed_ver parse_rc
+              set +e
+              parsed_ver="$(node -e '
+                const fs = require("fs");
+                const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                process.stdout.write(typeof data.version === "string" ? data.version.trim() : "");
+              ' "${body_file}" 2>/dev/null)"
+              parse_rc=$?
+              set -e
+              rm -f "${body_file}"
+              if [[ "${parse_rc}" -eq 0 && "${parsed_ver}" == "${ver}" ]]; then
+                return 0
+              fi
+              if [[ "${mode}" == "poll" ]]; then
+                echo "::warning::Transient invalid 200 payload for ${pkg}@${ver} (version='${parsed_ver}'); retrying..."
+                return 1
+              fi
+              echo "::error::Unexpected registry metadata version for ${pkg}@${ver}: '${parsed_ver}'"
+              exit 1
+            fi
+
+            body_text="$(head -c 400 "${body_file}" || true)"
+            rm -f "${body_file}"
+
+            if [[ "${http_code}" == "404" ]]; then
               return 1
             fi
 
-            echo "::error::npm view failed for ${pkg}@${ver} (exit ${rc}): ${stderr_val}"
+            if [[ "${mode}" == "poll" && ( "${http_code}" == "429" || "${http_code}" == "500" || "${http_code}" == "502" || "${http_code}" == "503" || "${http_code}" == "504" ) ]]; then
+              echo "::warning::Transient HTTP ${http_code} checking ${pkg}@${ver}; retrying..."
+              return 1
+            fi
+
+            echo "::error::Registry query failed for ${pkg}@${ver} (HTTP ${http_code}): ${body_text}"
             exit 1
           }
 
@@ -821,11 +858,30 @@ jobs:
             fi
 
             echo "Publishing ${pkg}@${version} (${tgz_file}) with --provenance --access public --tag ${dist_tag}..."
+            local pub_log pub_rc pub_out
+            pub_log="$(mktemp)"
+            set +e
             npm publish "${tgz_path}" \
               --provenance \
               --access public \
               --tag "${dist_tag}" \
-              --registry "${REGISTRY}"
+              --registry "${REGISTRY}" 2>&1 | tee "${pub_log}"
+            pub_rc="${PIPESTATUS[0]}"
+            set -e
+            pub_out="$(cat "${pub_log}")"
+            rm -f "${pub_log}"
+
+            if [[ "${pub_rc}" -eq 0 ]]; then
+              return 0
+            fi
+
+            if [[ "${pub_out}" == *"EPUBLISHCONFLICT"* || "${pub_out}" == *"cannot publish over the previously published versions"* ]]; then
+              echo "Skipping ${pkg}@${version}: npm reported version already published (pre-CDN-replication conflict)"
+              return 0
+            fi
+
+            echo "::error::npm publish failed for ${pkg}@${version} (exit ${pub_rc})"
+            exit "${pub_rc}"
           }
 
           mapfile -t platform_rows < <(node -e '
@@ -849,16 +905,19 @@ jobs:
 
           # 2. Poll registry availability until all 6 platform packages resolve
           echo "Verifying all 6 platform packages are visible on ${REGISTRY}..."
+          max_attempts=36
           for pkg_name in "${platform_names[@]}"; do
             visible=0
-            for attempt in 1 2 3 4 5 6; do
-              if is_version_published "${pkg_name}" "${version}"; then
-                echo "Confirmed ${pkg_name}@${version} on ${REGISTRY} (attempt ${attempt}/6)"
+            for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+              if is_version_published "${pkg_name}" "${version}" "poll"; then
+                echo "Confirmed ${pkg_name}@${version} on ${REGISTRY} (attempt ${attempt}/${max_attempts})"
                 visible=1
                 break
               fi
-              echo "Waiting for ${pkg_name}@${version} registry replication (attempt ${attempt}/6)..."
-              sleep 5
+              if [[ "${attempt}" -lt "${max_attempts}" ]]; then
+                echo "Waiting for ${pkg_name}@${version} registry replication (attempt ${attempt}/${max_attempts})..."
+                sleep 5
+              fi
             done
             if [[ "${visible}" -ne 1 ]]; then
               echo "::error::Timed out waiting for ${pkg_name}@${version} to resolve on ${REGISTRY}"

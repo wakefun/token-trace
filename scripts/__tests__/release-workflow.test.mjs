@@ -115,8 +115,17 @@ test('publish-npm job enforces OIDC permissions, Node >= 22.14, npm >= 11.5.1, n
   assert.match(pubNpmJob, /dist_tag="latest"/);
   assert.match(pubNpmJob, /--provenance/);
   assert.match(pubNpmJob, /--access public/);
-  assert.match(pubNpmJob, /E404/);
-  assert.match(pubNpmJob, /npm view/);
+  assert.equal(
+    pubNpmJob.includes('npm view'),
+    false,
+    'publish-npm must query registry directly via cache-busted curl rather than cached npm view'
+  );
+  assert.match(pubNpmJob, /encoded_pkg="\$\{pkg\/\\\/\/%2f\}"/);
+  assert.match(pubNpmJob, /Cache-Control: no-cache, no-store, max-age=0/);
+  assert.match(pubNpmJob, /Pragma: no-cache/);
+  assert.match(pubNpmJob, /EPUBLISHCONFLICT/);
+  assert.match(pubNpmJob, /cannot publish over the previously published versions/);
+  assert.match(pubNpmJob, /max_attempts=36/);
 
   // Verify platform-first -> poll -> @token-trace/app-last ordering
   const platformLoopIdx = pubNpmJob.indexOf('# 1. Publish all 6 platform binary packages first');
