@@ -101,9 +101,7 @@ fn downscale_4x4_premultiplied(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[path = "../../../win_res.rs"]
-    mod win_res;
+    use crate::win_res;
 
     const ICON_ICO_BYTES: &[u8] = include_bytes!("../../../assets/icon.ico");
 

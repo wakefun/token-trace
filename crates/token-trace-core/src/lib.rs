@@ -34,8 +34,9 @@ pub use model::{
     RoutingStatus, SessionMetadata, SpeedMode, SubSource, TimingMetrics,
 };
 pub use models_norm::{
-    ModelIdentity, canonicalize_model_string, classify_routing, normalize_model_name,
-    parse_model_identity, resolve_model_enum,
+    ModelIdentity, RoutingModelIdentity, canonical_model_token, canonicalize_model_string,
+    classify_routing, classify_routing_with_enum, normalize_model_name, parse_model_identity,
+    resolve_model_enum, routing_model_identity,
 };
 pub use pricing::{CostEstimate, ModelPricingRate, estimate_cost, lookup_pricing};
 pub use snapshot::{

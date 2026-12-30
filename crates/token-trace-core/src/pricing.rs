@@ -32,7 +32,11 @@ pub fn lookup_pricing(model_name: &str) -> Option<ModelPricingRate> {
             cache_write_per_m: 2.50,
             output_per_m: 15.00,
         }),
-        "gemini carbon" | "orchestrator (carbon)" => Some(ModelPricingRate {
+        "gemini carbon"
+        | "orchestrator (carbon)"
+        | "gemini argon"
+        | "orchestrator (argon)"
+        | "orchestrator" => Some(ModelPricingRate {
             input_per_m: 1.25,
             cache_read_per_m: 0.125,
             cache_write_per_m: 1.25,
@@ -51,13 +55,14 @@ pub fn lookup_pricing(model_name: &str) -> Option<ModelPricingRate> {
             output_per_m: 0.60,
         }),
         // Gemini 2.x / 3.x API reference rates
-        "gemini 3.5 pro" | "gemini 3 pro" => Some(ModelPricingRate {
+        "gemini 3.5 pro" | "gemini 3.1 pro" | "gemini 3 pro" => Some(ModelPricingRate {
             input_per_m: 2.00,
             cache_read_per_m: 0.20,
             cache_write_per_m: 2.00,
             output_per_m: 12.00,
         }),
-        "gemini 3.5 flash" | "gemini 3 flash" => Some(ModelPricingRate {
+        "gemini 3.8 flash" | "gemini 3.7 flash" | "gemini 3.6 flash" | "gemini 3.5 flash"
+        | "gemini 3 flash" => Some(ModelPricingRate {
             input_per_m: 0.50,
             cache_read_per_m: 0.05,
             cache_write_per_m: 0.50,
@@ -82,6 +87,18 @@ pub fn lookup_pricing(model_name: &str) -> Option<ModelPricingRate> {
             output_per_m: 0.40,
         }),
         // Anthropic Claude API reference rates
+        "claude opus 5.5" => Some(ModelPricingRate {
+            input_per_m: 4.00,
+            cache_read_per_m: 0.20,
+            cache_write_per_m: 5.00,
+            output_per_m: 20.00,
+        }),
+        "claude sonnet 5.5" => Some(ModelPricingRate {
+            input_per_m: 2.00,
+            cache_read_per_m: 0.10,
+            cache_write_per_m: 2.50,
+            output_per_m: 10.00,
+        }),
         "claude opus 4.6" | "claude opus 4.5" | "claude opus 4.1" | "claude opus 4" => {
             Some(ModelPricingRate {
                 input_per_m: 15.00,
@@ -169,5 +186,12 @@ mod tests {
         assert!((est.cache_savings_usd - 0.225).abs() < 1e-9);
 
         assert!(estimate_cost("my-unmapped-local-llm-7b", &tokens).is_none());
+        assert!(lookup_pricing("Gemini Argon (High)").is_some());
+        assert!(lookup_pricing("Gemini 4 Argon (Extra High)").is_some());
+        assert!(lookup_pricing("Orchestrator (Argon)").is_some());
+        assert!(lookup_pricing("Orchestrator (Carbon)").is_some());
+        assert!(lookup_pricing("Orchestrator (Neon)").is_some());
+        assert!(lookup_pricing("Claude Opus 5.5 (Medium)").is_some());
+        assert!(lookup_pricing("Gemini 3.8 Flash (High)").is_some());
     }
 }

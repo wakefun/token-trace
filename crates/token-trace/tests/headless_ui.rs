@@ -1892,3 +1892,784 @@ fn update_dialog_end_to_end_click_to_download_verify_hot_swap_relaunch_and_integ
     assert_eq!(std::fs::read(&current_exe).unwrap(), b"new-binary-v0.2.0");
     assert_eq!(launcher.targets(), vec![expected_relaunch]);
 }
+
+#[test]
+fn active_tab_persists_across_launches_and_drill_downs() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    // 1. Legacy settings.json without `last_active_tab` defaults cleanly to Overview
+    std::fs::write(
+        &settings_path,
+        r#"{"theme":"Light","unit_mode":"Km","default_time_range":"Last30d"}"#,
+    )
+    .unwrap();
+    let legacy_settings = load_settings_from(&settings_path);
+    assert_eq!(legacy_settings.last_active_tab, ActiveTab::Overview);
+
+    let app1 = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        legacy_settings,
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h1 = make_harness(app1);
+    assert_eq!(h1.app.active_tab, ActiveTab::Overview);
+    assert!(h1.find(Role::Label, "请求次数").is_some());
+
+    // 2. Click `请求追踪` in titlebar -> updates in-memory state and persists to settings.json
+    h1.click(Role::Tab, "请求追踪");
+    h1.frame();
+    assert_eq!(h1.app.active_tab, ActiveTab::Requests);
+    assert_eq!(
+        load_settings_from(&settings_path).last_active_tab,
+        ActiveTab::Requests
+    );
+
+    // 3. Relaunch with persisted settings.json -> opens directly on `请求追踪`
+    let relaunched_settings = load_settings_from(&settings_path);
+    let app2 = TokenTraceApp::with_snapshot(
+        Arc::clone(&snap),
+        relaunched_settings,
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    let mut h2 = make_harness(app2);
+    assert_eq!(h2.app.active_tab, ActiveTab::Requests);
+    assert!(h2.find(Role::Label, "请求次数").is_none());
+
+    // 4. Switch back to `数据概览` -> persists Overview
+    h2.click(Role::Tab, "数据概览");
+    h2.frame();
+    assert_eq!(h2.app.active_tab, ActiveTab::Overview);
+    assert_eq!(
+        load_settings_from(&settings_path).last_active_tab,
+        ActiveTab::Overview
+    );
+
+    // 5. Drill down from Overview into `请求追踪` via an expanded variant row click -> persists Requests
+    h2.app
+        .expanded_models
+        .insert("Gemini Neon (XHigh)".to_string());
+    h2.frame();
+    h2.scroll_at((760.0, 500.0), 0.0, 1200.0);
+    h2.frame();
+    let variant_label = h2
+        .find(Role::Label, "↳ gemini-4-neon-control")
+        .expect("expanded variant row must be visible after scrolling");
+    h2.click_at(variant_label.center());
+    h2.frame();
+    assert_eq!(h2.app.active_tab, ActiveTab::Requests);
+    assert_eq!(
+        load_settings_from(&settings_path).last_active_tab,
+        ActiveTab::Requests
+    );
+}
+
+fn rect_has_purple_thinking_pixels(snap: &Snapshot, rect: cpui::Rect) -> bool {
+    let x0 = (rect.x.floor().max(0.0) as u32).min(snap.width);
+    let y0 = (rect.y.floor().max(0.0) as u32).min(snap.height);
+    let x1 = ((rect.x + rect.w).ceil().max(0.0) as u32).min(snap.width);
+    let y1 = ((rect.y + rect.h).ceil().max(0.0) as u32).min(snap.height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = snap.pixels[(y * snap.width + x) as usize];
+            let r = ((p >> 16) & 0xff) as i32;
+            let g = ((p >> 8) & 0xff) as i32;
+            let b = (p & 0xff) as i32;
+            // Light theme `#7C3AED` (124, 58, 237) / Dark theme `#A78BFA` (167, 139, 250):
+            // Purple blends have distinctly higher blue AND higher red than green.
+            if b - g >= 24 && r - g >= 8 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let now_ms = fixed_now().timestamp_millis();
+
+    let mut sessions = HashMap::new();
+    sessions.insert(
+        "conv-compact".to_string(),
+        SessionMetadata {
+            conversation_id: "conv-compact".to_string(),
+            harness: Some(HarnessId::GoogleAntigravity),
+            sub_source: Some(SubSource::Desktop),
+            title: Some("紧凑追踪列表回归会话".to_string()),
+            workspace_path: Some(r"E:\hidden-parent\hidden-project".to_string()),
+            git_branch: Some("feat/never-in-list".to_string()),
+            source_path: "compact.db".to_string(),
+            ..Default::default()
+        },
+    );
+
+    // Build 4 chronological turns (displayed newest-first in Timestamp Desc order):
+    // Row 3 (oldest): High-cache primer so Row 2 triggers Cache Cleared anomaly on a Matched model!
+    // Row 2: Matched (`Gemini Helium (XHigh)` -> `gemini-4-helium`) WITH thinking_tokens = 80, output_tokens = 100,
+    //        ttft_ms = 640, AND `缓存清空` anomaly badge -> MUST still be compact 1 line!
+    // Row 1: Matched (`Gemini Carbon (High)` -> `gemini-4-carbon`) WITH output_tokens = 120, thinking_tokens = 0 ->
+    //        renders `120` alone with NO `/` and NO `思` prefix!
+    // Row 0 (newest): Variant (`Gemini Neon (XHigh)` -> `gemini-4-neon-control`) -> MUST expand to 2 lines!
+    let raws = vec![
+        // Primer turn (row 3)
+        RawRequestRecord {
+            event_id: "ev-primer".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-compact".to_string(),
+            execution_id: None,
+            provider_request_id: None,
+            provider_response_id: None,
+            gen_index: 0,
+            timestamp_ms: now_ms - 4 * 60_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-compact".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Helium (XHigh)".to_string(),
+            model_enum: Some(1559),
+            response_model: Some("gemini-4-helium".to_string()),
+            response_model_full: None,
+            api_provider: None,
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(1_000, 40_000, 0, 200, 50, 150, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(500),
+                streaming_ms: Some(2_000),
+                total_duration_ms: Some(2_500),
+            },
+            context_window: None,
+            status: RequestStatus::Success,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: "compact.db".to_string(),
+            from_fallback: false,
+        },
+        // Matched row WITH thinking=80, output=100, ttft=640, AND Cache Cleared anomaly (row 2)
+        RawRequestRecord {
+            event_id: "ev-matched-rich".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-compact".to_string(),
+            execution_id: None,
+            provider_request_id: None,
+            provider_response_id: None,
+            gen_index: 1,
+            timestamp_ms: now_ms - 3 * 60_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-compact".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Helium (XHigh)".to_string(),
+            model_enum: Some(1559),
+            response_model: Some("gemini-4-helium".to_string()),
+            response_model_full: None,
+            api_provider: None,
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(41_000, 0, 0, 100, 80, 20, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(640),
+                streaming_ms: Some(1_600),
+                total_duration_ms: Some(2_240),
+            },
+            context_window: None,
+            status: RequestStatus::Success,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: "compact.db".to_string(),
+            from_fallback: false,
+        },
+        // Matched row WITH output=120, thinking=0 (row 1)
+        RawRequestRecord {
+            event_id: "ev-matched-no-think".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-compact".to_string(),
+            execution_id: None,
+            provider_request_id: None,
+            provider_response_id: None,
+            gen_index: 2,
+            timestamp_ms: now_ms - 2 * 60_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-compact".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Carbon (High)".to_string(),
+            model_enum: Some(1427),
+            response_model: Some("gemini-4-carbon".to_string()),
+            response_model_full: None,
+            api_provider: None,
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(2_000, 18_000, 0, 120, 0, 120, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(320),
+                streaming_ms: Some(1_200),
+                total_duration_ms: Some(1_520),
+            },
+            context_window: None,
+            status: RequestStatus::Success,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: "compact.db".to_string(),
+            from_fallback: false,
+        },
+        // Variant row (`gemini-4-neon-control`) (row 1)
+        RawRequestRecord {
+            event_id: "ev-variant".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-compact".to_string(),
+            execution_id: None,
+            provider_request_id: None,
+            provider_response_id: None,
+            gen_index: 3,
+            timestamp_ms: now_ms - 60_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-compact".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Neon (XHigh)".to_string(),
+            model_enum: Some(1535),
+            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model_full: None,
+            api_provider: None,
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(2_000, 18_000, 0, 300, 150, 150, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(450),
+                streaming_ms: Some(2_400),
+                total_duration_ms: Some(2_850),
+            },
+            context_window: None,
+            status: RequestStatus::Success,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: "compact.db".to_string(),
+            from_fallback: false,
+        },
+        // Mismatch row (`Gemini Neon (XHigh)` -> `gemini-4-hydrogen`) (row 0)
+        RawRequestRecord {
+            event_id: "ev-mismatch".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-compact".to_string(),
+            execution_id: None,
+            provider_request_id: None,
+            provider_response_id: None,
+            gen_index: 4,
+            timestamp_ms: now_ms - 30_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-compact".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Neon (XHigh)".to_string(),
+            model_enum: Some(1535),
+            response_model: Some("gemini-4-hydrogen".to_string()),
+            response_model_full: None,
+            api_provider: None,
+            service_tier: None,
+            tokens: NormalizedTokenUsage::from_raw(2_000, 18_000, 0, 260, 0, 260, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(410),
+                streaming_ms: Some(2_000),
+                total_duration_ms: Some(2_410),
+            },
+            context_window: None,
+            status: RequestStatus::Success,
+            retries: 0,
+            error: None,
+            retry_errors: vec![],
+            step_indices: vec![],
+            source_path: "compact.db".to_string(),
+            from_fallback: false,
+        },
+    ];
+
+    let mut detected = HashSet::new();
+    detected.insert(HarnessId::GoogleAntigravity);
+    let snap = Arc::new(build_snapshot_with_tz(
+        raws,
+        sessions,
+        &detected,
+        ScanStats::default(),
+        vec![],
+        &Local,
+    ));
+
+    let app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings {
+            theme: ThemeMode::Light,
+            default_time_range: TimeRangePreset::All,
+            last_active_tab: ActiveTab::Requests,
+            ..Default::default()
+        },
+        settings_path,
+        Some(now_ms),
+    );
+    let mut h = make_harness(app);
+
+    // 1. Verify renamed headers: `会话` (not `会话 / 项目`) and `输出(含思考)` (with purple `含思考`)
+    let time_header = h
+        .find(Role::ColumnHeader, "时间")
+        .expect("time column header must exist");
+    assert!(h.find(Role::ColumnHeader, "会话").is_some());
+    assert!(h.find(Role::ColumnHeader, "会话 / 项目").is_none());
+    let output_header = h
+        .find(Role::ColumnHeader, "输出(含思考)")
+        .expect("`输出(含思考)` column header must exist");
+    assert!(
+        rect_has_purple_thinking_pixels(h.snapshot(), output_header.rect()),
+        "header `输出(含思考)` must render `含思考` in purple thinking color"
+    );
+    assert!(
+        !rect_has_purple_thinking_pixels(h.snapshot(), time_header.rect()),
+        "ordinary header `时间` should not contain purple thinking pixels"
+    );
+
+    // 2. Confirm row order & verify `ev-matched-rich` has Cache Cleared + Matched routing
+    assert_eq!(h.app.view.filtered_indices.len(), 5);
+    let idx_mismatch = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-mismatch")
+        .unwrap();
+    let idx_variant = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-variant")
+        .unwrap();
+    let idx_no_think = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-matched-no-think")
+        .unwrap();
+    let idx_matched_rich = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-matched-rich")
+        .unwrap();
+    let matched_rich_rec = h
+        .app
+        .snapshot
+        .request_by_id(h.app.view.filtered_indices[idx_matched_rich])
+        .unwrap();
+    assert_eq!(
+        matched_rich_rec.routing_status,
+        token_trace_core::RoutingStatus::Matched
+    );
+    assert!(
+        matched_rich_rec.cache_anomaly.is_some(),
+        "ev-matched-rich must carry an active cache anomaly badge"
+    );
+
+    // 3. Verify variable row heights: Matched row (even with thinking + TTFT + cache anomaly) < Variant & Mismatch rows!
+    let rows = h.all(Role::Row);
+    assert_eq!(rows.len(), 5);
+    let mismatch_rect = rows[idx_mismatch].rect();
+    let variant_rect = rows[idx_variant].rect();
+    let no_think_rect = rows[idx_no_think].rect();
+    let matched_rich_rect = rows[idx_matched_rich].rect();
+    assert!(
+        matched_rich_rect.h < variant_rect.h,
+        "Matched row with thinking+TTFT+anomaly (h={}) must stay shorter than Variant row (h={})",
+        matched_rich_rect.h,
+        variant_rect.h
+    );
+    assert!(
+        matched_rich_rect.h < mismatch_rect.h,
+        "Matched row with thinking+TTFT+anomaly (h={}) must stay shorter than Mismatch row (h={})",
+        matched_rich_rect.h,
+        mismatch_rect.h
+    );
+    assert!(
+        (matched_rich_rect.h - no_think_rect.h).abs() < 1.5,
+        "Matched row with thinking+TTFT+anomaly (h={}) must remain single-line height matching plain Matched row (h={})",
+        matched_rich_rect.h,
+        no_think_rect.h
+    );
+    // Variant & Mismatch line 2 appear; Matched responseModel is suppressed
+    assert!(h.find(Role::Label, "↳ gemini-4-neon-control").is_some());
+    assert!(h.find(Role::Label, "↳ gemini-4-hydrogen").is_some());
+    assert!(h.find(Role::Label, "gemini-4-helium").is_none());
+    assert!(h.find(Role::Label, "↳ gemini-4-helium").is_none());
+
+    // 4. Verify `输出(含思考)` cell rendering: `100/80` with purple `80` and NO `思` prefix,
+    //    and `120` alone with NO `/` when thinking_tokens == 0
+    let labels = h.all(Role::Label);
+    assert!(
+        !labels
+            .iter()
+            .any(|el| el.name().is_some_and(|n| n.starts_with('思'))),
+        "output column must no longer render legacy `思` prefix"
+    );
+    let within_rect = |el: &cpui_test::Element, row: cpui::Rect| {
+        let r = el.rect();
+        r.y >= row.y - 1.0 && (r.y + r.h) <= (row.y + row.h + 1.0)
+    };
+    let think_80 = labels
+        .iter()
+        .find(|el| el.name() == Some("80") && within_rect(el, matched_rich_rect))
+        .expect("matched_rich row must show purple thinking count `80`");
+    assert!(
+        labels
+            .iter()
+            .any(|el| el.name() == Some("100") && within_rect(el, matched_rich_rect)),
+        "matched_rich row must show output count `100`"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|el| el.name() == Some("/") && within_rect(el, matched_rich_rect)),
+        "matched_rich row must separate output and thinking with `/`"
+    );
+    assert!(
+        rect_has_purple_thinking_pixels(h.snapshot(), think_80.rect()),
+        "thinking share `80` must render in purple thinking color"
+    );
+
+    assert!(
+        labels
+            .iter()
+            .any(|el| el.name() == Some("120") && within_rect(el, no_think_rect)),
+        "no-thinking row must show `120`"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|el| el.name() == Some("/") && within_rect(el, no_think_rect)),
+        "no-thinking row must omit `/` when thinking_tokens == 0"
+    );
+
+    // 5. Verify `会话` column omits project/branch text from list rows
+    assert!(
+        !labels.iter().any(|el| el.name().is_some_and(|n| {
+            n.contains("hidden-parent/hidden-project") || n.contains("feat/never-in-list")
+        })),
+        "requests list must not render project label or git branch inside `会话` rows"
+    );
+
+    // 6. Verify header sorting works without opening the detail sheet
+    h.click(Role::ColumnHeader, "输出(含思考)");
+    h.frame();
+    assert_eq!(h.app.sort.column, SortColumn::OutputTokens);
+    assert!(
+        h.find(Role::Label, "Token 精确明细").is_none(),
+        "sorting `输出(含思考)` must not open request detail sheet"
+    );
+
+    // 7. Verify column width dragging & double-click reset on `模型` column splitter
+    let model_header_before = h.find(Role::ColumnHeader, "模型").unwrap().rect().w;
+    let splitter = h
+        .find(Role::Splitter, "模型")
+        .expect("model column resize handle must exist");
+    let start = splitter.center();
+    h.drag_at(start, (start.0 + 60.0, start.1));
+    h.frame();
+    let model_header_after = h.find(Role::ColumnHeader, "模型").unwrap().rect().w;
+    assert!(
+        model_header_after > model_header_before + 30.0,
+        "dragging column splitter must widen column ({model_header_before} -> {model_header_after})"
+    );
+    assert!(h.app.table_column_widths[2] > model_header_before + 30.0);
+
+    // Double-click resets custom width to default sentinel (-1.0)
+    h.double_click(Role::Splitter, "模型");
+    h.frame();
+    assert!(h.app.table_column_widths[2] < 0.0);
+
+    // 8. Verify keyboard navigation (`Key::Down` + `Key::Enter`) opens Request Detail sheet
+    h.key(cpui::Key::Down);
+    h.frame();
+    assert_eq!(h.app.selected_row, Some(0));
+    h.key(cpui::Key::Enter);
+    h.frame();
+    assert!(
+        h.find(Role::Label, "Token 精确明细").is_some(),
+        "pressing Enter on a selected row must open request-detail sheet"
+    );
+}
+
+#[test]
+fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let now_ms = fixed_now().timestamp_millis();
+
+    let mut sessions = HashMap::new();
+    sessions.insert(
+        "conv-detail-zero".to_string(),
+        SessionMetadata {
+            conversation_id: "conv-detail-zero".to_string(),
+            harness: Some(HarnessId::GoogleAntigravity),
+            sub_source: Some(SubSource::Desktop),
+            title: Some("请求详情零值过滤测试会话".to_string()),
+            workspace_path: Some(r"E:\work\token-trace".to_string()),
+            git_branch: Some("main".to_string()),
+            source_path: r"C:\data\conv-detail-zero.db".to_string(),
+            ..Default::default()
+        },
+    );
+
+    // Request 1 (newest, row 0): Partial-zero request with unknown cost, cache_read=0, cache_write=0,
+    // thinking=0, zero + positive context categories, and ttft_ms=Some(0).
+    let partial_zero = RawRequestRecord {
+        event_id: "ev-partial-zero".to_string(),
+        harness: HarnessId::GoogleAntigravity,
+        sub_source: SubSource::Desktop,
+        conversation_id: "conv-detail-zero".to_string(),
+        execution_id: None,
+        provider_request_id: None,
+        provider_response_id: None,
+        gen_index: 1,
+        timestamp_ms: now_ms - 10_000,
+        scope: RequestScope::Primary,
+        subagent_type: None,
+        cascade_id: Some("conv-detail-zero".to_string()),
+        parent_cascade_id: None,
+        root_cascade_id: None,
+        fork_source_cascade_id: None,
+        requested_model: "my-unmapped-custom-model".to_string(),
+        model_enum: None,
+        response_model: None,
+        response_model_full: None,
+        api_provider: Some("custom-provider".to_string()),
+        service_tier: None,
+        tokens: NormalizedTokenUsage::from_raw(1_500, 0, 0, 250, 0, 250, true),
+        timing: TimingMetrics {
+            ttft_ms: Some(0),
+            streaming_ms: Some(2_000),
+            total_duration_ms: Some(2_000),
+        },
+        context_window: Some(ContextWindowUsage {
+            used_tokens: 1_750,
+            max_tokens: 200_000,
+            categories: vec![
+                ContextCategoryUsage {
+                    label: "系统提示".to_string(),
+                    tokens: 1_250,
+                    children: vec![],
+                },
+                ContextCategoryUsage {
+                    label: "零值空分类".to_string(),
+                    tokens: 0,
+                    children: vec![],
+                },
+                ContextCategoryUsage {
+                    label: "全零父分类".to_string(),
+                    tokens: 0,
+                    children: vec![ContextCategoryUsage {
+                        label: "全零子分类".to_string(),
+                        tokens: 0,
+                        children: vec![],
+                    }],
+                },
+                ContextCategoryUsage {
+                    label: "含正子项分类".to_string(),
+                    tokens: 0,
+                    children: vec![
+                        ContextCategoryUsage {
+                            label: "零值兄弟子项".to_string(),
+                            tokens: 0,
+                            children: vec![],
+                        },
+                        ContextCategoryUsage {
+                            label: "正值子项".to_string(),
+                            tokens: 500,
+                            children: vec![],
+                        },
+                    ],
+                },
+            ],
+        }),
+        status: RequestStatus::Success,
+        retries: 0,
+        error: None,
+        retry_errors: vec![],
+        step_indices: vec![],
+        source_path: r"C:\data\conv-detail-zero.db".to_string(),
+        from_fallback: false,
+    };
+
+    // Request 2 (row 1): All-zero aborted request (0 tokens, $0.00 cost, 0ms timing, 0-used context window).
+    let all_zero = RawRequestRecord {
+        event_id: "ev-all-zero".to_string(),
+        harness: HarnessId::GoogleAntigravity,
+        sub_source: SubSource::Desktop,
+        conversation_id: "conv-detail-zero".to_string(),
+        execution_id: None,
+        provider_request_id: None,
+        provider_response_id: None,
+        gen_index: 0,
+        timestamp_ms: now_ms - 60_000,
+        scope: RequestScope::Primary,
+        subagent_type: None,
+        cascade_id: Some("conv-detail-zero".to_string()),
+        parent_cascade_id: None,
+        root_cascade_id: None,
+        fork_source_cascade_id: None,
+        requested_model: "Gemini Neon (XHigh)".to_string(),
+        model_enum: Some(1535),
+        response_model: None,
+        response_model_full: None,
+        api_provider: Some("google-antigravity".to_string()),
+        service_tier: None,
+        tokens: NormalizedTokenUsage::from_raw(0, 0, 0, 0, 0, 0, true),
+        timing: TimingMetrics {
+            ttft_ms: Some(0),
+            streaming_ms: None,
+            total_duration_ms: Some(0),
+        },
+        context_window: Some(ContextWindowUsage {
+            used_tokens: 0,
+            max_tokens: 200_000,
+            categories: vec![ContextCategoryUsage {
+                label: "空分类".to_string(),
+                tokens: 0,
+                children: vec![],
+            }],
+        }),
+        status: RequestStatus::Canceled,
+        retries: 0,
+        error: None,
+        retry_errors: vec![],
+        step_indices: vec![],
+        source_path: r"C:\data\conv-detail-zero.db".to_string(),
+        from_fallback: false,
+    };
+
+    let mut detected = HashSet::new();
+    detected.insert(HarnessId::GoogleAntigravity);
+    let snap = Arc::new(build_snapshot_with_tz(
+        vec![partial_zero, all_zero],
+        sessions,
+        &detected,
+        ScanStats::default(),
+        vec![],
+        &Local,
+    ));
+
+    let app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings {
+            default_time_range: TimeRangePreset::All,
+            last_active_tab: ActiveTab::Requests,
+            ..Default::default()
+        },
+        settings_path,
+        Some(now_ms),
+    );
+    let mut h = make_harness(app);
+
+    // 1. Inspect partial-zero request (row 0)
+    let partial_idx = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-partial-zero")
+        .unwrap();
+    h.app.select_row(Some(partial_idx));
+    h.app.pending_open_dialog = Some("request-detail");
+    h.frame();
+    h.frame();
+
+    // Summary: unknown cost must NOT show `等效费用`
+    assert!(
+        !h.all(Role::Label)
+            .iter()
+            .any(|el| el.name().is_some_and(|n| n.starts_with("等效费用"))),
+        "unknown/$0.00 cost must omit `等效费用` in Summary"
+    );
+
+    // Token Breakdown: positive rows shown, zero rows & 0.0% cache hit rate omitted
+    assert!(h.find(Role::Label, "Token 精确明细").is_some());
+    assert!(
+        !h.all(Role::Label)
+            .iter()
+            .any(|el| el.name().is_some_and(|n| n.starts_with("缓存命中率 "))),
+        "0.0% cache hit rate without anomaly must be omitted from Token Breakdown header"
+    );
+    assert!(h.find(Role::Label, "未缓存输入 (Uncached Input)").is_some());
+    assert!(h.find(Role::Label, "可见输出 (Visible Output)").is_some());
+    assert!(h.find(Role::Label, "总计 (Grand Total)").is_some());
+    assert!(h.find(Role::Label, "缓存读取 (Cache Read)").is_none());
+    assert!(h.find(Role::Label, "缓存写入 (Cache Write)").is_none());
+    assert!(h.find(Role::Label, "思考链 (Thinking)").is_none());
+
+    // Context Window: positive categories shown, zero-only categories recursively omitted
+    assert!(
+        h.find(Role::Label, "上下文窗口占用 (Context Window)")
+            .is_some()
+    );
+    assert!(h.find(Role::Label, "系统提示").is_some());
+    assert!(h.find(Role::Label, "含正子项分类").is_some());
+    assert!(h.find(Role::Label, "正值子项").is_some());
+    assert!(h.find(Role::Label, "零值空分类").is_none());
+    assert!(h.find(Role::Label, "全零父分类").is_none());
+    assert!(h.find(Role::Label, "全零子分类").is_none());
+    assert!(h.find(Role::Label, "零值兄弟子项").is_none());
+
+    // Timing Forensics: `ttft_ms == 0` omitted while positive Streaming/Total/Speed tiles remain
+    assert!(h.find(Role::Label, "时延与吞吐量诊断").is_some());
+    assert!(h.find(Role::Label, "首字延迟 (TTFT)").is_none());
+    assert!(h.find(Role::Label, "流式时长 (Streaming)").is_some());
+    assert!(h.find(Role::Label, "总耗时 (Total)").is_some());
+    assert!(h.find(Role::Label, "展示速度").is_some());
+
+    // Scroll detail sheet down to Provenance card: BOTH `项目` and `工作区路径` MUST render!
+    h.scroll_at((1100.0, 500.0), 0.0, 600.0);
+    h.frame();
+    assert!(h.find(Role::Label, "会话与工作区溯源").is_some());
+    assert!(h.find(Role::Label, "项目").is_some());
+    assert!(h.find(Role::Label, "work/token-trace").is_some());
+    assert!(h.find(Role::Label, "工作区路径").is_some());
+    assert!(h.find(Role::Label, r"E:\work\token-trace").is_some());
+
+    // 2. Step to all-zero aborted request (`ev-all-zero`): Token, Context, Timing cards + `等效费用` all omitted!
+    let zero_idx = h
+        .app
+        .view
+        .find_row_by_event_id(&h.app.snapshot, "ev-all-zero")
+        .unwrap();
+    h.app.select_row(Some(zero_idx));
+    h.frame();
+    assert!(
+        !h.all(Role::Label)
+            .iter()
+            .any(|el| el.name().is_some_and(|n| n.starts_with("等效费用"))),
+        "$0.00 cost on zero-token request must omit `等效费用`"
+    );
+    assert!(h.find(Role::Label, "Token 精确明细").is_none());
+    assert!(
+        h.find(Role::Label, "上下文窗口占用 (Context Window)")
+            .is_none()
+    );
+    assert!(h.find(Role::Label, "时延与吞吐量诊断").is_none());
+    // Summary & Provenance (with both `项目` and `工作区路径`) remain visible!
+    assert!(h.find(Role::Label, "会话与工作区溯源").is_some());
+    assert!(h.find(Role::Label, "项目").is_some());
+    assert!(h.find(Role::Label, "工作区路径").is_some());
+}

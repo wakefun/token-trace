@@ -13,10 +13,14 @@ import {
   PLATFORM_PACKAGES,
   REPO_ROOT,
   expectedTarballFilename,
+  parseCargoWorkspaceVersion,
   parseTgzEntries,
   verifyNpmTarballs,
   verifySingleTarball,
 } from '../verify-npm-packages.mjs';
+
+const ACTIVE_VERSION = parseCargoWorkspaceVersion(path.join(REPO_ROOT, 'Cargo.toml'));
+const ACTIVE_TAG = `v${ACTIVE_VERSION}`;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -96,7 +100,7 @@ function createSyntheticPayloadsDir(root) {
   for (const dir of ['win32-x64', 'win32-arm64']) {
     const p = path.join(payloadsDir, dir, 'token-trace.exe');
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, Buffer.from(`MZ-synthetic-${dir}-v0.2.0`));
+    fs.writeFileSync(p, Buffer.from(`MZ-synthetic-${dir}-${ACTIVE_TAG}`));
   }
 
   // macOS payloads as mode-preserving Token-Trace-app.tar.gz (matching CI artifact layout)
@@ -108,7 +112,7 @@ function createSyntheticPayloadsDir(root) {
       {
         path: 'Token Trace.app/Contents/Info.plist',
         mode: 0o644,
-        data: '<plist><dict><key>CFBundleVersion</key><string>0.2.0</string></dict></plist>\n',
+        data: `<plist><dict><key>CFBundleVersion</key><string>${ACTIVE_VERSION}</string></dict></plist>\n`,
       },
       {
         path: 'Token Trace.app/Contents/PkgInfo',
@@ -123,7 +127,7 @@ function createSyntheticPayloadsDir(root) {
       {
         path: 'Token Trace.app/Contents/MacOS/token-trace',
         mode: 0o755,
-        data: Buffer.from(`MACHO-synthetic-${dir}-v0.2.0`),
+        data: Buffer.from(`MACHO-synthetic-${dir}-${ACTIVE_TAG}`),
       },
       {
         path: 'Token Trace.app/Contents/_CodeSignature/CodeResources',
@@ -142,7 +146,7 @@ function createSyntheticPayloadsDir(root) {
       {
         path: 'token-trace',
         mode: 0o755,
-        data: Buffer.from(`ELF-synthetic-${dir}-v0.2.0`),
+        data: Buffer.from(`ELF-synthetic-${dir}-${ACTIVE_TAG}`),
       },
     ]);
     fs.writeFileSync(p, linTgz);
@@ -159,6 +163,9 @@ test('packaging scripts have LF-only line endings', () => {
 });
 
 test('offline 7-package staging + npm pack + verify-npm-packages succeeds in isolated temp dir', () => {
+  assert.equal(ACTIVE_VERSION, '0.3.0');
+  assert.equal(ACTIVE_TAG, 'v0.3.0');
+
   const tmp = makeTempDir('tt-pack-offline-');
   try {
     const payloadsDir = createSyntheticPayloadsDir(tmp);
@@ -171,10 +178,10 @@ test('offline 7-package staging + npm pack + verify-npm-packages succeeds in iso
       stageDir,
       outDir,
       iconPath: path.join(REPO_ROOT, 'assets', 'icon.png'),
-      expectedVersion: '0.2.0',
+      expectedVersion: ACTIVE_VERSION,
     });
 
-    assert.equal(packManifest.version, '0.2.0');
+    assert.equal(packManifest.version, ACTIVE_VERSION);
     assert.equal(packManifest.platformPackages.length, 6);
     assert.equal(packManifest.appPackage.name, '@token-trace/app');
 
@@ -182,7 +189,7 @@ test('offline 7-package staging + npm pack + verify-npm-packages succeeds in iso
       tarballsDir: outDir,
       cargoTomlPath: path.join(REPO_ROOT, 'Cargo.toml'),
       sourceDir: path.join(REPO_ROOT, 'npm'),
-      expectedTag: 'v0.2.0',
+      expectedTag: ACTIVE_TAG,
       requirePosixModes: process.platform !== 'win32',
       requireMacosCodesign: true,
     });
@@ -191,7 +198,7 @@ test('offline 7-package staging + npm pack + verify-npm-packages succeeds in iso
     assert.equal(verifyRes.verifiedCount, 7);
 
     // Double-check macOS tarball contains Token Trace.app entries with spaces preserved
-    const macTgz = path.join(outDir, expectedTarballFilename(PLATFORM_PACKAGES[2], '0.2.0'));
+    const macTgz = path.join(outDir, expectedTarballFilename(PLATFORM_PACKAGES[2], ACTIVE_VERSION));
     const macEntries = parseTgzEntries(fs.readFileSync(macTgz)).map((e) => e.path);
     assert.ok(macEntries.includes('package/Token Trace.app/Contents/Info.plist'));
     assert.ok(macEntries.includes('package/Token Trace.app/Contents/MacOS/token-trace'));
@@ -220,7 +227,7 @@ test('verifySingleTarball rejects CRLF shebang, missing 0755 mode, AppleDouble s
     const crlfRes = verifySingleTarball({
       tgzPath: crlfAppTgz,
       pkgSpec: APP_PACKAGE,
-      expectedVersion: '0.2.0',
+      expectedVersion: ACTIVE_VERSION,
       requirePosixModes: true,
     });
     assert.equal(crlfRes.ok, false);
@@ -240,7 +247,7 @@ test('verifySingleTarball rejects CRLF shebang, missing 0755 mode, AppleDouble s
     const badModeRes = verifySingleTarball({
       tgzPath: badModeAppTgz,
       pkgSpec: APP_PACKAGE,
-      expectedVersion: '0.2.0',
+      expectedVersion: ACTIVE_VERSION,
       requirePosixModes: true,
     });
     assert.equal(badModeRes.ok, false);
@@ -270,7 +277,7 @@ test('verifySingleTarball rejects CRLF shebang, missing 0755 mode, AppleDouble s
     const sidecarRes = verifySingleTarball({
       tgzPath: sidecarMacTgz,
       pkgSpec: macSpec,
-      expectedVersion: '0.2.0',
+      expectedVersion: ACTIVE_VERSION,
       requirePosixModes: true,
     });
     assert.equal(sidecarRes.ok, false);
@@ -295,7 +302,7 @@ test('verifySingleTarball rejects CRLF shebang, missing 0755 mode, AppleDouble s
     const missingBinRes = verifySingleTarball({
       tgzPath: missingBinTgz,
       pkgSpec: linuxSpec,
-      expectedVersion: '0.2.0',
+      expectedVersion: ACTIVE_VERSION,
       requirePosixModes: true,
     });
     assert.equal(missingBinRes.ok, false);
@@ -309,7 +316,9 @@ test('verifySingleTarball rejects CRLF shebang, missing 0755 mode, AppleDouble s
       requirePosixModes: false,
     });
     assert.equal(mismatchRes.ok, false);
-    assert.ok(mismatchRes.errors.some((e) => /expected version "0\.9\.9", got "0\.2\.0"/.test(e)));
+    assert.ok(
+      mismatchRes.errors.some((e) => e.includes(`expected version "0.9.9", got "${ACTIVE_VERSION}"`))
+    );
 
     // 6. Cargo.toml vs release tag mismatch fails verifyNpmTarballs
     const mismatchCargo = path.join(tmp, 'Cargo-mismatch.toml');
@@ -318,11 +327,13 @@ test('verifySingleTarball rejects CRLF shebang, missing 0755 mode, AppleDouble s
       tarballsDir: tmp,
       cargoTomlPath: mismatchCargo,
       sourceDir: path.join(REPO_ROOT, 'npm'),
-      expectedTag: 'v0.2.0',
+      expectedTag: ACTIVE_TAG,
       checkSourceManifests: true,
     });
     assert.equal(tagMismatchRes.ok, false);
-    assert.ok(tagMismatchRes.errors.some((e) => /Release tag "v0\.2\.0".*Cargo\.toml/.test(e)));
+    assert.ok(
+      tagMismatchRes.errors.some((e) => new RegExp(`Release tag "${ACTIVE_TAG}".*Cargo\\.toml`).test(e))
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

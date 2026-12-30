@@ -8,6 +8,7 @@ use token_trace_core::{
     SubSource, TimeRangePreset, UnitMode, ViewSlice, evaluate_view_slice,
     evaluate_view_slice_with_tz, export_requests_csv, export_requests_json,
 };
+pub use token_trace_engine::ActiveTab;
 use token_trace_engine::{
     AppSettings, EngineHandle, EngineProgress, IndexPhase, ScanConfig, ThemeMode,
     default_app_data_dir, load_default_settings, save_settings_to, settings_file_path,
@@ -17,14 +18,6 @@ use crate::updater::{
     ReleaseInfo, UpdateCheckOutcome, UpdateEvent, UpdateUiState, UpdaterConfig, UpdaterController,
     should_run_auto_update_check,
 };
-
-/// Active top-level workspace tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ActiveTab {
-    #[default]
-    Overview,
-    Requests,
-}
 
 /// Metric selected for the Overview Trend Chart and 371-Cell Activity Heatmap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,6 +81,8 @@ pub struct TokenTraceApp {
     pub filter: FilterState,
     pub sort: SortState,
     pub table_column_widths: Vec<f32>,
+    pub active_column_resize: Option<(usize, f32, f32)>,
+    pub scroll_to_selected: bool,
 
     pub snapshot: Arc<AnalyticsSnapshot>,
     pub view: ViewSlice,
@@ -212,14 +207,17 @@ impl TokenTraceApp {
         scan_config: ScanConfig,
         live_engine_enabled: bool,
     ) -> Self {
+        let initial_tab = settings.last_active_tab;
         Self {
             settings,
             settings_path,
-            active_tab: ActiveTab::Overview,
+            active_tab: initial_tab,
             chart_metric: ChartMetric::Tokens,
             filter: FilterState::default(),
             sort: SortState::default(),
             table_column_widths: Vec::new(),
+            active_column_resize: None,
+            scroll_to_selected: false,
             snapshot: Arc::new(AnalyticsSnapshot::default()),
             view: ViewSlice::default(),
             has_received_snapshot: false,
@@ -366,6 +364,7 @@ impl TokenTraceApp {
             }
         };
         self.select_row(Some(next));
+        self.scroll_to_selected = true;
     }
 
     /// Filters the workspace to the parent session of a subagent request (or its own conversation ID).
@@ -381,8 +380,17 @@ impl TokenTraceApp {
         if self.filter.scope == token_trace_core::ScopeFilter::Subagent {
             self.filter.scope = token_trace_core::ScopeFilter::All;
         }
-        self.active_tab = ActiveTab::Requests;
+        self.set_active_tab(ActiveTab::Requests);
         self.rebuild_view_slice();
+    }
+
+    /// Switches the active top-level workspace tab and persists the selection to `settings.json`.
+    pub fn set_active_tab(&mut self, tab: ActiveTab) {
+        if self.active_tab != tab || self.settings.last_active_tab != tab {
+            self.active_tab = tab;
+            self.settings.last_active_tab = tab;
+            self.persist_settings();
+        }
     }
 
     pub fn sidebar_nav(&self) -> SidebarNav {

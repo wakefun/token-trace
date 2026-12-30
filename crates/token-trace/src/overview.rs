@@ -984,7 +984,7 @@ pub fn render_overview(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Token
     }
     if let Some(scope) = clicked_scope_jump {
         app.filter.scope = scope;
-        app.active_tab = ActiveTab::Requests;
+        app.set_active_tab(ActiveTab::Requests);
         app.rebuild_view_slice();
     }
     if let Some(slice) = clicked_time_slice {
@@ -1009,14 +1009,14 @@ pub fn render_overview(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Token
         }
         app.filter.response_model = None;
         if jump {
-            app.active_tab = ActiveTab::Requests;
+            app.set_active_tab(ActiveTab::Requests);
         }
         app.rebuild_view_slice();
     }
     if let Some((model, resp_model)) = clicked_variant_filter {
         app.filter.model = Some(model);
         app.filter.response_model = Some(resp_model);
-        app.active_tab = ActiveTab::Requests;
+        app.set_active_tab(ActiveTab::Requests);
         app.rebuild_view_slice();
     }
     if let Some((project, jump)) = clicked_project_filter {
@@ -1026,7 +1026,7 @@ pub fn render_overview(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Token
             app.filter.project = Some(project);
         }
         if jump {
-            app.active_tab = ActiveTab::Requests;
+            app.set_active_tab(ActiveTab::Requests);
         }
         app.rebuild_view_slice();
     }

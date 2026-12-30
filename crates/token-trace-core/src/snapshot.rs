@@ -13,7 +13,9 @@ use crate::filter::{FilterState, SortState, TimeRangePreset};
 use crate::model::{
     RawRequestRecord, RequestRecord, RequestScope, RequestStatus, SessionMetadata, SubSource,
 };
-use crate::models_norm::{classify_routing, parse_model_identity};
+use crate::models_norm::{
+    canonicalize_model_string, classify_routing_with_enum, parse_model_identity, resolve_model_enum,
+};
 use crate::pricing::estimate_cost;
 
 /// Summary of indexing scan performance and coverage.
@@ -93,7 +95,22 @@ pub fn build_snapshot_with_tz<Tz: TimeZone>(
     disambiguate_session_project_labels(&mut sessions);
 
     let mut requests: Vec<RequestRecord> = Vec::with_capacity(raw_requests.len());
-    for raw in raw_requests {
+    for mut raw in raw_requests {
+        // Re-resolve cached `"Model #<enum>"` placeholders when `resolve_model_enum` now knows the enum,
+        // and re-canonicalize legacy cached model strings (e.g., `"Gemini 4 Argon ..."` / `"(Extra High)"`).
+        if raw.requested_model.starts_with("Model #") {
+            let enum_id = raw.model_enum.or_else(|| {
+                raw.requested_model
+                    .strip_prefix("Model #")
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+            });
+            if let Some(resolved) = enum_id.and_then(resolve_model_enum) {
+                raw.requested_model = canonicalize_model_string(resolved);
+            }
+        } else if !raw.requested_model.trim().is_empty() {
+            raw.requested_model = canonicalize_model_string(&raw.requested_model);
+        }
+
         let session = sessions.get(&raw.conversation_id);
         let session_title = session
             .and_then(|s| s.title.as_deref())
@@ -119,7 +136,11 @@ pub fn build_snapshot_with_tz<Tz: TimeZone>(
 
         let cache_hit_rate = compute_cache_hit_rate(&raw.tokens);
         let speed = compute_request_speed(&raw.tokens, &raw.timing);
-        let routing_status = classify_routing(&raw.requested_model, raw.response_model.as_deref());
+        let routing_status = classify_routing_with_enum(
+            &raw.requested_model,
+            raw.model_enum,
+            raw.response_model.as_deref(),
+        );
         let cost = estimate_cost(&raw.requested_model, &raw.tokens);
 
         requests.push(RequestRecord {
@@ -1391,5 +1412,87 @@ mod tests {
         assert_eq!(ov.model_breakdown[0].variants.len(), 2);
         assert_eq!(ov.project_usages.len(), 2);
         assert_eq!(ov.project_usages[0].micro_heatmap.len(), 28);
+    }
+
+    #[test]
+    fn snapshot_re_resolves_cached_model_enum_placeholders_and_uses_enum_routing() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let t1 = tz
+            .with_ymd_and_hms(2026, 5, 10, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let mut r1 = sample_raw(
+            "r-enum-1669",
+            "conv-enum",
+            t1,
+            "Model #1669",
+            Some("gemini-flash-worker-agy"),
+            1000,
+            2000,
+            300,
+            100,
+        );
+        r1.model_enum = Some(1669);
+
+        let mut r2 = sample_raw(
+            "r-enum-1417",
+            "conv-enum",
+            t1 + 1000,
+            "Model #1417",
+            Some("gemini-4-argon"),
+            1000,
+            2000,
+            300,
+            100,
+        );
+        r2.model_enum = Some(1417);
+
+        let mut r3 = sample_raw(
+            "r-enum-unknown",
+            "conv-enum",
+            t1 + 2000,
+            "Model #9999",
+            Some("gemini-4-neon"),
+            1000,
+            2000,
+            300,
+            100,
+        );
+        r3.model_enum = Some(9999);
+
+        let mut detected = HashSet::new();
+        detected.insert(HarnessId::GoogleAntigravity);
+        let snap = build_snapshot_with_tz(
+            vec![r1, r2, r3],
+            HashMap::new(),
+            &detected,
+            ScanStats::default(),
+            vec![],
+            &tz,
+        );
+
+        assert_eq!(
+            snap.requests[0].raw.requested_model,
+            "Gemini Hydrogen (Orchestrator)"
+        );
+        assert_eq!(
+            snap.requests[0].routing_status,
+            crate::model::RoutingStatus::Matched
+        );
+
+        assert_eq!(snap.requests[1].raw.requested_model, "Gemini Argon (High)");
+        assert_eq!(snap.requests[1].model_family, "Gemini Argon");
+        assert_eq!(
+            snap.requests[1].routing_status,
+            crate::model::RoutingStatus::Matched
+        );
+        assert!(snap.requests[1].estimated_cost_usd.is_some());
+
+        assert_eq!(snap.requests[2].raw.requested_model, "Model #9999");
+        assert_eq!(
+            snap.requests[2].routing_status,
+            crate::model::RoutingStatus::Variant
+        );
     }
 }

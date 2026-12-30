@@ -10,7 +10,7 @@ pub use cache::{
 };
 pub use coordinator::{EngineProgress, IndexPhase, ScanConfig, ScanCoordinator};
 pub use settings::{
-    AppSettings, ResolvedTheme, SETTINGS_FILENAME, ThemeMode, default_app_data_dir,
+    ActiveTab, AppSettings, ResolvedTheme, SETTINGS_FILENAME, ThemeMode, default_app_data_dir,
     load_default_settings, load_settings_from, save_default_settings, save_settings_to,
     settings_file_path,
 };

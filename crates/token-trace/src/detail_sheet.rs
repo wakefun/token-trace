@@ -237,7 +237,13 @@ fn render_summary_card(
                     }
                 });
 
-            if let Some(ref resp) = req.raw.response_model {
+            if let Some(resp) = req
+                .raw
+                .response_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text("实际返回 (responseModel):").text_size(11.5).muted();
                     ui.text(resp)
@@ -248,7 +254,7 @@ fn render_summary_card(
                 });
             }
 
-            // Timestamp + Cost + Cache Savings row
+            // Timestamp + Cost + Cache Savings row (omit zero/unreported cost and savings)
             ui.row()
                 .w_fill()
                 .pt(4)
@@ -261,12 +267,16 @@ fn render_summary_card(
                         .muted()
                         .tabular_nums(true);
                     ui.spacer();
-                    ui.text(format!("等效费用 {}", format_usd(req.estimated_cost_usd)))
-                        .text_size(12.0)
-                        .font_medium()
-                        .tabular_nums(true);
-                    if let Some(saved) = req.estimated_cache_savings_usd
-                        && saved > 0.0
+                    if let Some(cost) = req.estimated_cost_usd.filter(|c| c.is_finite() && *c > 0.0)
+                    {
+                        ui.text(format!("等效费用 {}", format_usd(Some(cost))))
+                            .text_size(12.0)
+                            .font_medium()
+                            .tabular_nums(true);
+                    }
+                    if let Some(saved) = req
+                        .estimated_cache_savings_usd
+                        .filter(|s| s.is_finite() && *s > 0.0)
                     {
                         ui.text(format!("省 {}", format_usd(Some(saved))))
                             .text_size(11.5)
@@ -279,6 +289,10 @@ fn render_summary_card(
 
 fn render_token_breakdown_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &TokenPalette) {
     let t = &req.raw.tokens;
+    if t.total_tokens() == 0 {
+        return;
+    }
+
     let comp = TokenComposition {
         cache_read: t.cache_read,
         uncached_input: t.bar_uncached_input(),
@@ -287,6 +301,8 @@ fn render_token_breakdown_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &T
         total_tokens: t.total_tokens(),
     };
     let palette_copy = *palette;
+    let show_cache_rate =
+        req.cache_hit_rate.is_some_and(|r| r.is_finite() && r > 0.0) || req.cache_anomaly.is_some();
 
     ui.column()
         .w_fill()
@@ -304,15 +320,17 @@ fn render_token_breakdown_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &T
                     ui.text("Token 精确明细")
                         .font_semibold()
                         .text_color(palette.text_primary);
-                    let rate_color = palette.cache_rate_color(req.cache_hit_rate);
-                    ui.text(format!(
-                        "缓存命中率 {}",
-                        format_cache_hit_rate(req.cache_hit_rate)
-                    ))
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(rate_color)
-                    .tabular_nums(true);
+                    if show_cache_rate {
+                        let rate_color = palette.cache_rate_color(req.cache_hit_rate);
+                        ui.text(format!(
+                            "缓存命中率 {}",
+                            format_cache_hit_rate(req.cache_hit_rate)
+                        ))
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(rate_color)
+                        .tabular_nums(true);
+                    }
                 });
 
             ui.canvas(Sizing::FILL, 10)
@@ -359,7 +377,8 @@ fn render_token_breakdown_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &T
                 ),
             ];
 
-            for (label, val, dot_color, bold) in rows {
+            for (label, val, dot_color, bold) in rows.into_iter().filter(|(_, val, _, _)| *val > 0)
+            {
                 ui.row()
                     .w_fill()
                     .justify_between()
@@ -397,11 +416,20 @@ fn render_token_breakdown_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &T
         });
 }
 
+fn category_has_positive_tokens(cat: &ContextCategoryUsage) -> bool {
+    cat.tokens > 0 || cat.children.iter().any(category_has_positive_tokens)
+}
+
 fn render_context_window_card(
     ui: &mut Ui<'_>,
     cw: &token_trace_core::ContextWindowUsage,
     palette: &TokenPalette,
 ) {
+    let has_positive_categories = cw.categories.iter().any(category_has_positive_tokens);
+    if cw.used_tokens == 0 && !has_positive_categories {
+        return;
+    }
+
     let ratio = cw.utilization_ratio().unwrap_or(0.0);
     let pct_str = if cw.max_tokens > 0 {
         format!("{:.1}%", (ratio * 100.0).min(100.0))
@@ -450,7 +478,7 @@ fn render_context_window_card(
                 .pointer_events_none()
                 .paint(|p| paint_share_bar(p, ratio, bar_color, track));
 
-            if !cw.categories.is_empty() {
+            if has_positive_categories {
                 ui.column().w_fill().pt(2).gap(4).children(|ui| {
                     for cat in &cw.categories {
                         render_context_category(ui, cat, 0, palette);
@@ -466,6 +494,10 @@ fn render_context_category(
     depth: usize,
     palette: &TokenPalette,
 ) {
+    if !category_has_positive_tokens(cat) {
+        return;
+    }
+
     let indent = (depth as f32) * 12.0;
     ui.row()
         .w_fill()
@@ -481,11 +513,13 @@ fn render_context_category(
                     palette.text_muted
                 })
                 .truncate();
-            ui.text(format_comma_u64(cat.tokens))
-                .text_size(11.5)
-                .mono()
-                .text_color(palette.text_primary)
-                .tabular_nums(true);
+            if cat.tokens > 0 {
+                ui.text(format_comma_u64(cat.tokens))
+                    .text_size(11.5)
+                    .mono()
+                    .text_color(palette.text_primary)
+                    .tabular_nums(true);
+            }
         });
     for child in &cat.children {
         render_context_category(ui, child, depth + 1, palette);
@@ -495,6 +529,31 @@ fn render_context_category(
 fn render_timing_forensics_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &TokenPalette) {
     let timing = &req.raw.timing;
     let speed = &req.speed;
+
+    let mut tiles: Vec<(&'static str, String)> = Vec::with_capacity(6);
+    if let Some(ms) = timing.ttft_ms.filter(|&v| v > 0) {
+        tiles.push(("首字延迟 (TTFT)", format_duration_ms(Some(ms))));
+    }
+    if let Some(ms) = timing.streaming_ms.filter(|&v| v > 0) {
+        tiles.push(("流式时长 (Streaming)", format_duration_ms(Some(ms))));
+    }
+    if let Some(ms) = timing.effective_duration_ms().filter(|&v| v > 0) {
+        tiles.push(("总耗时 (Total)", format_duration_ms(Some(ms))));
+    }
+    if let Some(tps) = speed.stream_tps.filter(|v| v.is_finite() && *v > 0.0) {
+        tiles.push(("Stream tok/s", format_tps(Some(tps))));
+    }
+    if let Some(tps) = speed.whole_tps.filter(|v| v.is_finite() && *v > 0.0) {
+        tiles.push(("Whole tok/s", format_tps(Some(tps))));
+    }
+    if let Some(tps) = speed.display_tps.filter(|v| v.is_finite() && *v > 0.0) {
+        tiles.push(("展示速度", format_tps(Some(tps))));
+    }
+
+    if tiles.is_empty() && !speed.buffered_tail {
+        return;
+    }
+
     let mode_label = match speed.mode {
         SpeedMode::Stream => "流式输出 (Stream)",
         SpeedMode::Whole => "整段耗时 (Whole)",
@@ -517,11 +576,13 @@ fn render_timing_forensics_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &
                     ui.text("时延与吞吐量诊断")
                         .font_semibold()
                         .text_color(palette.text_primary);
-                    ui.badge(mode_label).tone(if speed.buffered_tail {
-                        Tone::Warning
-                    } else {
-                        Tone::Neutral
-                    });
+                    if speed.mode != SpeedMode::None || speed.buffered_tail {
+                        ui.badge(mode_label).tone(if speed.buffered_tail {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        });
+                    }
                 });
 
             if speed.buffered_tail {
@@ -543,44 +604,13 @@ fn render_timing_forensics_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &
                     });
             }
 
-            ui.grid_cols(3).w_fill().gap(8).children(|ui| {
-                render_mini_stat(
-                    ui,
-                    "首字延迟 (TTFT)",
-                    &format_duration_ms(timing.ttft_ms),
-                    palette,
-                );
-                render_mini_stat(
-                    ui,
-                    "流式时长 (Streaming)",
-                    &format_duration_ms(timing.streaming_ms),
-                    palette,
-                );
-                render_mini_stat(
-                    ui,
-                    "总耗时 (Total)",
-                    &format_duration_ms(timing.effective_duration_ms()),
-                    palette,
-                );
-                render_mini_stat(
-                    ui,
-                    "Stream tok/s",
-                    &format_tps(speed.stream_tps),
-                    palette,
-                );
-                render_mini_stat(
-                    ui,
-                    "Whole tok/s",
-                    &format_tps(speed.whole_tps),
-                    palette,
-                );
-                render_mini_stat(
-                    ui,
-                    "展示速度",
-                    &format_tps(speed.display_tps),
-                    palette,
-                );
-            });
+            if !tiles.is_empty() {
+                ui.grid_cols(3).w_fill().gap(8).children(|ui| {
+                    for (label, value) in &tiles {
+                        render_mini_stat(ui, label, value, palette);
+                    }
+                });
+            }
         });
 }
 
@@ -806,13 +836,24 @@ fn render_provenance_card(
                     });
             }
 
-            if let Some(ref ws) = req.workspace_path {
+            if !req.project_label.trim().is_empty() {
+                render_kv_copy_row(ui, "项目", req.project_label.trim(), false, palette);
+            }
+            if let Some(ws) = req
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 render_kv_copy_row(ui, "工作区路径", ws, true, palette);
-            } else {
-                render_kv_copy_row(ui, "项目标签", &req.project_label, false, palette);
             }
 
-            if let Some(ref branch) = req.git_branch {
+            if let Some(branch) = req
+                .git_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 ui.row()
                     .w_fill()
                     .justify_between()
@@ -825,14 +866,28 @@ fn render_provenance_card(
                     });
             }
 
-            if let Some(ref provider) = req.raw.api_provider {
+            if let Some(provider) = req
+                .raw
+                .api_provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 render_kv_copy_row(ui, "API Provider", provider, false, palette);
             }
-            if let Some(ref tier) = req.raw.service_tier {
+            if let Some(tier) = req
+                .raw
+                .service_tier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 render_kv_copy_row(ui, "Service Tier", tier, false, palette);
             }
 
-            render_kv_copy_row(ui, "来源文件", &req.raw.source_path, true, palette);
+            if !req.raw.source_path.trim().is_empty() {
+                render_kv_copy_row(ui, "来源文件", req.raw.source_path.trim(), true, palette);
+            }
 
             if req.raw.from_fallback {
                 ui.badge("来源: transcript.jsonl 回退解析").warning();

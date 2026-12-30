@@ -267,7 +267,7 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
         });
 
     if active_tab != app.active_tab {
-        app.active_tab = active_tab;
+        app.set_active_tab(active_tab);
     }
     if unit_mode != app.settings.unit_mode {
         app.set_unit_mode(unit_mode);

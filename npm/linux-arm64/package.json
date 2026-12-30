@@ -1,6 +1,6 @@
 {
   "name": "@token-trace/linux-arm64",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Platform binary distribution package for Token Trace (Linux arm64)",
   "license": "Apache-2.0",
   "repository": {

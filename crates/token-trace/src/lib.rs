@@ -18,6 +18,9 @@ pub mod update_dialog;
 pub mod updater;
 pub mod verify_local;
 pub mod win_console;
+#[cfg(test)]
+#[path = "../win_res.rs"]
+pub(crate) mod win_res;
 
 pub use cli::{
     CliAction, CliParseError, format_help_text, format_version_line, has_cli_invocation_args,

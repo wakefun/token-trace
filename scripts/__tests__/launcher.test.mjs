@@ -18,7 +18,7 @@ const require = createRequire(import.meta.url);
 const launcher = require(LAUNCHER_PATH);
 
 function makeTempDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
 function writeMockBinary(filePath, { name, version, logFile, exitCode = 0, failInstall = false }) {

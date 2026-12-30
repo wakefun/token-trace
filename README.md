@@ -174,7 +174,7 @@ cargo build --release --locked --bin token-trace
 
 - **版本一致性强校验**：工作流严格校验 `Cargo.toml` `[workspace.package].version`、全部 7 个 `npm/*/package.json`（含 `@token-trace/app` 的精确 `optionalDependencies`）以及 `v*` 标签去掉前缀后的版本号完全一致，不一致时立即失败（`exit 1`）并阻断所有发布。
 - **手动演练（`workflow_dispatch`）**：在任意非 `v*` 分支手动触发 `Release` 工作流，将编译并校验全部 6 个目标平台，生成 6 个 GitHub Release 归档包 + `SHA256SUMS.txt`（上传为 `token-trace-release-assets`），同时通过 `pack-npm` 打包并离线校验全部 7 个 `@token-trace/*` `.tgz` 包（上传为 `token-trace-npm-tarballs`），**不会**创建或修改任何 GitHub Release，也**不会**执行 `npm publish`。
-- **正式发布（推送 `v*` 标签）**：推送匹配 `v*` 的标签（例如 `git tag v0.2.0 && git push origin v0.2.0`；包含 `-` 的预发布标签如 `v0.2.0-rc.1` 会自动标记为 GitHub Pre-release 并以 npm `--tag next` 发布），工作流在全部 6 个平台构建、`bundle` 与 `pack-npm` 校验通过后：
+- **正式发布（推送 `v*` 标签）**：推送匹配 `v*` 的标签（例如 `git tag v0.3.0 && git push origin v0.3.0`；包含 `-` 的预发布标签如 `v0.3.0-rc.1` 会自动标记为 GitHub Pre-release 并以 npm `--tag next` 发布），工作流在全部 6 个平台构建、`bundle` 与 `pack-npm` 校验通过后：
   1. 自动创建或幂等更新对应 GitHub Release，附带自动生成的 Release Notes、6 个归档包与 `SHA256SUMS.txt`。
   2. 通过 npm OIDC Trusted Publishing（`permissions: id-token: write`、`Node.js >= 22.14`、`npm >= 11.5.1`、`--provenance --access public`）按序幂等发布：先发布全部 6 个 `@token-trace/<os>-<arch>` 平台包，轮询确认全部 6 个平台包在 `registry.npmjs.org` 可解析后，最后发布 `@token-trace/app`。
 

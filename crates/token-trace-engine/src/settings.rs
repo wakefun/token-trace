@@ -70,6 +70,14 @@ impl ThemeMode {
     }
 }
 
+/// Active top-level workspace tab persisted across desktop launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ActiveTab {
+    #[default]
+    Overview,
+    Requests,
+}
+
 /// Persisted user settings stored in `%LOCALAPPDATA%\token-trace\settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -78,6 +86,7 @@ pub struct AppSettings {
     pub unit_mode: UnitMode,
     pub custom_scan_paths: Vec<PathBuf>,
     pub default_time_range: TimeRangePreset,
+    pub last_active_tab: ActiveTab,
     pub auto_check_updates: bool,
     pub last_update_check_ms: Option<i64>,
 }
@@ -89,6 +98,7 @@ impl Default for AppSettings {
             unit_mode: UnitMode::Km,
             custom_scan_paths: Vec::new(),
             default_time_range: TimeRangePreset::Last7d,
+            last_active_tab: ActiveTab::Overview,
             auto_check_updates: true,
             last_update_check_ms: None,
         }
@@ -182,6 +192,7 @@ mod tests {
         assert_eq!(ThemeMode::default(), ThemeMode::System);
         let defaults = AppSettings::default();
         assert_eq!(defaults.theme, ThemeMode::System);
+        assert_eq!(defaults.last_active_tab, ActiveTab::Overview);
         assert!(defaults.auto_check_updates);
         assert_eq!(defaults.last_update_check_ms, None);
         assert_eq!(ResolvedTheme::default(), ResolvedTheme::Light);
@@ -224,17 +235,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = settings_file_path(dir.path());
         for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
-            let s = AppSettings {
-                theme: mode,
-                unit_mode: UnitMode::WanYi,
-                custom_scan_paths: vec![PathBuf::from(r"D:\custom\antigravity")],
-                default_time_range: TimeRangePreset::Last30d,
-                auto_check_updates: false,
-                last_update_check_ms: Some(1_765_000_000_000),
-            };
-            save_settings_to(&path, &s).unwrap();
-            let loaded = load_settings_from(&path);
-            assert_eq!(loaded, s);
+            for tab in [ActiveTab::Overview, ActiveTab::Requests] {
+                let s = AppSettings {
+                    theme: mode,
+                    unit_mode: UnitMode::WanYi,
+                    custom_scan_paths: vec![PathBuf::from(r"D:\custom\antigravity")],
+                    default_time_range: TimeRangePreset::Last30d,
+                    last_active_tab: tab,
+                    auto_check_updates: false,
+                    last_update_check_ms: Some(1_765_000_000_000),
+                };
+                save_settings_to(&path, &s).unwrap();
+                let loaded = load_settings_from(&path);
+                assert_eq!(loaded, s);
+            }
         }
     }
 
@@ -277,8 +291,16 @@ mod tests {
             vec![PathBuf::from(r"D:\logs")]
         );
         assert_eq!(loaded_legacy.default_time_range, TimeRangePreset::Last30d);
+        assert_eq!(loaded_legacy.last_active_tab, ActiveTab::Overview);
         assert!(loaded_legacy.auto_check_updates);
         assert_eq!(loaded_legacy.last_update_check_ms, None);
+
+        // Persisted `"last_active_tab": "Requests"` restores cleanly
+        let requests_tab = dir.path().join("requests_tab.json");
+        std::fs::write(&requests_tab, r#"{"last_active_tab":"Requests"}"#).unwrap();
+        let loaded_req_tab = load_settings_from(&requests_tab);
+        assert_eq!(loaded_req_tab.last_active_tab, ActiveTab::Requests);
+        assert_eq!(loaded_req_tab.theme, ThemeMode::System);
 
         // JSON omitting `theme` defaults to System via `#[serde(default)]`
         let omitted = dir.path().join("omitted.json");
