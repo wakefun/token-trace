@@ -10,6 +10,7 @@ use crate::sidebar::{render_harness_catalog_sheet, render_sidebar};
 use crate::state::{ActiveTab, TokenTraceApp, WatchStatus};
 use crate::theme::{TokenPalette, appearance_for_mode, build_cpui_theme};
 use crate::topbar::{render_filter_bar, render_title_bar};
+use crate::update_dialog::render_update_dialog;
 
 impl App for TokenTraceApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
@@ -18,6 +19,9 @@ impl App for TokenTraceApp {
             app.quit();
             return;
         }
+
+        // Bind live UI waker for background updater progress and completion callbacks.
+        self.updater.set_cpui_waker(app.waker());
 
         // Lazily spawn background indexing + hybrid live watcher once running in desktop mode.
         if self.live_engine_enabled && self.engine.is_none() {
@@ -61,6 +65,16 @@ impl App for TokenTraceApp {
             self.apply_snapshot(snap);
         } else if self.slice_dirty {
             self.rebuild_view_slice();
+        }
+
+        // Defer automatic startup update checks strictly until AFTER the initial analytics
+        // snapshot has arrived so warm-cache startup remains < 300ms with zero network I/O.
+        self.maybe_schedule_startup_auto_update();
+
+        // Drain background update worker events and exit cleanly once updated app is launched.
+        self.poll_updater_events();
+        if self.restart_requested && self.quit_on_restart {
+            app.quit();
         }
     }
 
@@ -162,8 +176,10 @@ impl App for TokenTraceApp {
             });
 
         // Right-side Slide-Over Sheets (Request Detail Inspector, 25-Harness Catalog, Settings)
+        // and user-confirmed Software Update Dialog
         render_request_detail_sheet(ui, self, &palette);
         render_harness_catalog_sheet(ui, self, &palette);
         render_settings_sheet(ui, self, &palette);
+        render_update_dialog(ui, self, &palette);
     }
 }

@@ -78,6 +78,8 @@ pub struct AppSettings {
     pub unit_mode: UnitMode,
     pub custom_scan_paths: Vec<PathBuf>,
     pub default_time_range: TimeRangePreset,
+    pub auto_check_updates: bool,
+    pub last_update_check_ms: Option<i64>,
 }
 
 impl Default for AppSettings {
@@ -87,6 +89,8 @@ impl Default for AppSettings {
             unit_mode: UnitMode::Km,
             custom_scan_paths: Vec::new(),
             default_time_range: TimeRangePreset::Last7d,
+            auto_check_updates: true,
+            last_update_check_ms: None,
         }
     }
 }
@@ -176,7 +180,10 @@ mod tests {
     #[test]
     fn default_settings_follow_system_theme() {
         assert_eq!(ThemeMode::default(), ThemeMode::System);
-        assert_eq!(AppSettings::default().theme, ThemeMode::System);
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.theme, ThemeMode::System);
+        assert!(defaults.auto_check_updates);
+        assert_eq!(defaults.last_update_check_ms, None);
         assert_eq!(ResolvedTheme::default(), ResolvedTheme::Light);
         assert!(!ResolvedTheme::Light.is_dark());
         assert!(ResolvedTheme::Dark.is_dark());
@@ -222,6 +229,8 @@ mod tests {
                 unit_mode: UnitMode::WanYi,
                 custom_scan_paths: vec![PathBuf::from(r"D:\custom\antigravity")],
                 default_time_range: TimeRangePreset::Last30d,
+                auto_check_updates: false,
+                last_update_check_ms: Some(1_765_000_000_000),
             };
             save_settings_to(&path, &s).unwrap();
             let loaded = load_settings_from(&path);
@@ -233,14 +242,43 @@ mod tests {
     fn settings_json_backward_compatible_deserialization_and_fallbacks() {
         let dir = tempfile::tempdir().unwrap();
 
-        // Missing file defaults to System
+        // Missing file defaults to System + auto_check_updates=true + last_update_check_ms=None
         let missing = dir.path().join("missing.json");
-        assert_eq!(load_settings_from(&missing).theme, ThemeMode::System);
+        let loaded_missing = load_settings_from(&missing);
+        assert_eq!(loaded_missing.theme, ThemeMode::System);
+        assert!(loaded_missing.auto_check_updates);
+        assert_eq!(loaded_missing.last_update_check_ms, None);
 
-        // Invalid JSON defaults to System
+        // Invalid JSON defaults cleanly
         let invalid = dir.path().join("invalid.json");
         std::fs::write(&invalid, "{not valid json").unwrap();
-        assert_eq!(load_settings_from(&invalid).theme, ThemeMode::System);
+        let loaded_invalid = load_settings_from(&invalid);
+        assert_eq!(loaded_invalid.theme, ThemeMode::System);
+        assert!(loaded_invalid.auto_check_updates);
+        assert_eq!(loaded_invalid.last_update_check_ms, None);
+
+        // Legacy settings.json omitting update fields defaults to auto_check_updates=true & None
+        let legacy = dir.path().join("legacy.json");
+        std::fs::write(
+            &legacy,
+            r#"{
+                "theme": "Dark",
+                "unit_mode": "WanYi",
+                "custom_scan_paths": ["D:\\logs"],
+                "default_time_range": "Last30d"
+            }"#,
+        )
+        .unwrap();
+        let loaded_legacy = load_settings_from(&legacy);
+        assert_eq!(loaded_legacy.theme, ThemeMode::Dark);
+        assert_eq!(loaded_legacy.unit_mode, UnitMode::WanYi);
+        assert_eq!(
+            loaded_legacy.custom_scan_paths,
+            vec![PathBuf::from(r"D:\logs")]
+        );
+        assert_eq!(loaded_legacy.default_time_range, TimeRangePreset::Last30d);
+        assert!(loaded_legacy.auto_check_updates);
+        assert_eq!(loaded_legacy.last_update_check_ms, None);
 
         // JSON omitting `theme` defaults to System via `#[serde(default)]`
         let omitted = dir.path().join("omitted.json");
@@ -248,6 +286,8 @@ mod tests {
         let loaded_omitted = load_settings_from(&omitted);
         assert_eq!(loaded_omitted.theme, ThemeMode::System);
         assert_eq!(loaded_omitted.unit_mode, UnitMode::WanYi);
+        assert!(loaded_omitted.auto_check_updates);
+        assert_eq!(loaded_omitted.last_update_check_ms, None);
 
         // Existing persisted values `"System"`, `"Light"`, and `"Dark"` deserialize cleanly
         for (raw, expected) in [

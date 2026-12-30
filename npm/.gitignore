@@ -1,0 +1,8 @@
+node_modules/
+*.tgz
+.stage/
+dist/
+win32-*/bin/
+linux-*/bin/
+linux-*/assets/
+darwin-*/Token Trace.app/

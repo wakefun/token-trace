@@ -6,12 +6,29 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 cpui.workspace = true
+flate2.workspace = true
+rustls.workspace = true
+semver.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
 token-trace-core.workspace = true
 token-trace-engine.workspace = true
 token-trace-providers.workspace = true
+ureq.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_UI_Shell",
+] }
 
 [dev-dependencies]
 cpui-test.workspace = true

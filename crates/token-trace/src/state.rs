@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use token_trace_core::{
     AnalyticsSnapshot, FilterState, HarnessId, RequestRecord, SortColumn, SortDirection, SortState,
     SubSource, TimeRangePreset, UnitMode, ViewSlice, evaluate_view_slice,
@@ -11,6 +11,11 @@ use token_trace_core::{
 use token_trace_engine::{
     AppSettings, EngineHandle, EngineProgress, IndexPhase, ScanConfig, ThemeMode,
     default_app_data_dir, load_default_settings, save_settings_to, settings_file_path,
+};
+
+use crate::updater::{
+    ReleaseInfo, UpdateCheckOutcome, UpdateEvent, UpdateUiState, UpdaterConfig, UpdaterController,
+    should_run_auto_update_check,
 };
 
 /// Active top-level workspace tab.
@@ -114,6 +119,13 @@ pub struct TokenTraceApp {
 
     // Optional fixed clock used in deterministic headless tests
     pub fixed_now_ms: Option<i64>,
+
+    // In-app auto-update worker, UI state machine & restart lifecycle
+    pub updater: UpdaterController,
+    pub update_state: UpdateUiState,
+    pub auto_update_startup_checked: bool,
+    pub restart_requested: bool,
+    pub quit_on_restart: bool,
 
     // Track whether shortcuts or buttons requested focus/modal open on next pass
     pub pending_open_dialog: Option<&'static str>,
@@ -228,6 +240,11 @@ impl TokenTraceApp {
             watch_status: WatchStatus::default(),
             last_engine_error: None,
             fixed_now_ms: None,
+            updater: UpdaterController::new(UpdaterConfig::default()),
+            update_state: UpdateUiState::Idle,
+            auto_update_startup_checked: false,
+            restart_requested: false,
+            quit_on_restart: live_engine_enabled,
             pending_open_dialog: None,
             pending_close_dialog: None,
         }
@@ -413,6 +430,142 @@ impl TokenTraceApp {
             self.settings.unit_mode = mode;
             self.persist_settings();
         }
+    }
+
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        if self.settings.auto_check_updates != enabled {
+            self.settings.auto_check_updates = enabled;
+            self.persist_settings();
+        }
+    }
+
+    /// Returns the active clock timestamp in epoch milliseconds (honoring `fixed_now_ms` in tests).
+    pub fn current_clock_ms(&self) -> i64 {
+        self.fixed_now_ms
+            .unwrap_or_else(|| Utc::now().timestamp_millis())
+    }
+
+    /// Returns the currently discovered newer release, if any.
+    pub fn available_update_release(&self) -> Option<&ReleaseInfo> {
+        self.update_state.available_release()
+    }
+
+    /// Runs the deferred post-snapshot automatic startup update check at most once per process
+    /// lifetime, strictly after `live_engine_enabled && has_received_snapshot`, respecting
+    /// `auto_check_updates` and the 6-hour (`21,600,000 ms`) persisted cooldown.
+    pub fn maybe_schedule_startup_auto_update(&mut self) -> bool {
+        if !self.live_engine_enabled
+            || !self.has_received_snapshot
+            || self.auto_update_startup_checked
+        {
+            return false;
+        }
+        self.auto_update_startup_checked = true;
+
+        let now_ms = self.current_clock_ms();
+        if !should_run_auto_update_check(&self.settings, now_ms) {
+            return false;
+        }
+
+        self.settings.last_update_check_ms = Some(now_ms);
+        self.persist_settings();
+        self.update_state = UpdateUiState::Checking;
+        self.updater.start_check();
+        true
+    }
+
+    /// Triggers an immediate asynchronous update check from Settings, bypassing both
+    /// `auto_check_updates` and the 6-hour cooldown while persisting `last_update_check_ms`.
+    pub fn trigger_manual_update_check(&mut self) -> bool {
+        if self.update_state.is_busy() {
+            return false;
+        }
+        let now_ms = self.current_clock_ms();
+        self.settings.last_update_check_ms = Some(now_ms);
+        self.persist_settings();
+        self.update_state = UpdateUiState::Checking;
+        self.updater.start_check();
+        true
+    }
+
+    /// Starts downloading, verifying, and applying the available update strictly after explicit
+    /// user confirmation in the update dialog.
+    pub fn trigger_confirmed_update_download(&mut self) -> bool {
+        if self.update_state.is_downloading_or_applying() {
+            return false;
+        }
+        let Some(release) = self.update_state.available_release().cloned() else {
+            return false;
+        };
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+        };
+        self.updater.start_download_and_apply(release);
+        true
+    }
+
+    /// Drains all queued background updater events and updates `self.update_state` (setting
+    /// `self.restart_requested = true` on [`UpdateEvent::RestartReady`]).
+    pub fn poll_updater_events(&mut self) -> bool {
+        let active_gen = self.updater.active_generation();
+        let mut handled_any = false;
+        while let Ok(ev) = self.updater.try_recv() {
+            if ev.generation() != active_gen {
+                continue;
+            }
+            handled_any = true;
+            match ev {
+                UpdateEvent::CheckCompleted { result, .. } => match result {
+                    Ok(UpdateCheckOutcome::UpToDate) => {
+                        self.update_state = UpdateUiState::UpToDate;
+                    }
+                    Ok(UpdateCheckOutcome::Available(release)) => {
+                        self.update_state = UpdateUiState::Available(release);
+                    }
+                    Err(message) => {
+                        self.update_state = UpdateUiState::Failed {
+                            release: None,
+                            message,
+                        };
+                    }
+                },
+                UpdateEvent::DownloadProgress {
+                    release,
+                    downloaded_bytes,
+                    total_bytes,
+                    ..
+                } => {
+                    self.update_state = UpdateUiState::Downloading {
+                        release,
+                        downloaded_bytes,
+                        total_bytes,
+                    };
+                }
+                UpdateEvent::VerifyingAndApplying { release, .. } => {
+                    self.update_state = UpdateUiState::VerifyingAndApplying { release };
+                }
+                UpdateEvent::RestartReady {
+                    release, outcome, ..
+                } => {
+                    self.update_state = UpdateUiState::Restarting {
+                        release,
+                        target: outcome.target,
+                    };
+                    self.restart_requested = true;
+                }
+                UpdateEvent::ApplyFailed {
+                    release, message, ..
+                } => {
+                    self.update_state = UpdateUiState::Failed {
+                        release: Some(release),
+                        message,
+                    };
+                }
+            }
+        }
+        handled_any
     }
 
     pub fn add_custom_scan_path(&mut self, path: PathBuf) -> bool {

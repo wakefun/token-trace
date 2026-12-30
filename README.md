@@ -17,6 +17,7 @@
 - **逐条请求级追踪**：直观展示每条请求的输入/输出 Token 用量、**缓存率（Cache Hit Rate）** 与 **生成速度（Tokens/s）** 等详情信息。
 - **本地数据聚合统计**：多维度汇总统计本地 Token 使用详情、缓存复用情况与速度表现，全局消耗一目了然。
 - **零侵入直读本地文件**：直接只读访问各 AI Harness 在本地生成的文件，不劫持网络流量、不安装证书、不改动原有工具的任何配置，纯本地运行，安全无感。
+- **一键原生桌面集成与自动更新**：支持通过 npm（`npx` / `npm i -g`）跨平台分发并原生安装至系统应用目录，内置纯 Rust 应用内自动更新（支持 `registry.npmjs.org` 与 `registry.npmmirror.com` 镜像回退，强制先验 `SHA-512` 完整性摘要再原子替换重启）。
 - **Rust + `cpui` 高效快速**：底层使用 Rust 编写，UI 采用 [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui)（即时模式、纯 CPU 渲染原生桌面框架），无需 Electron/WebView 或重型 GPU 上下文，轻量快速地呈现本地 Token 详情与统计数据。
 
 ## 本地工具支持列表
@@ -59,9 +60,62 @@
 
 ## 安装与下载
 
-### 下载预编译二进制（GitHub Releases）
+### 通过 npm 安装与运行（推荐）
 
-前往项目的 **GitHub Releases** 页面下载对应系统与 CPU 架构的归档包以及校验清单 `SHA256SUMS.txt`：
+Token Trace 通过作用域包 `@token-trace/app` 与 6 个平台原生二进制包（`win32`/`darwin`/`linux` × `x64`/`arm64`）分发，安装过程无需编译、不执行远程二进制下载脚本。
+
+#### 1. 一键安装为原生桌面应用（推荐）
+
+```bash
+npx @token-trace/app@latest --install
+```
+
+执行后自动完成当前系统的原生桌面集成（可附加 `--quiet` 静默输出）：
+- **Windows**：安装至 `%LOCALAPPDATA%\Programs\Token Trace\token-trace.exe` 并通过原生 Win32 COM 创建「开始菜单」与「桌面」快捷方式。
+- **macOS**：将 `Token Trace.app` 安装至 `/Applications`（无写权限时自动回退至 `~/Applications`）。
+- **Linux**：安装可执行文件与图标至 `${XDG_DATA_HOME:-~/.local/share}/token-trace/` 并注册 XDG 桌面入口。
+
+#### 2. 即开即用（零残留体验）
+
+```bash
+npx @token-trace/app
+```
+
+直接从临时 `npx` 缓存启动 Token Trace，不创建任何桌面快捷方式或系统目录文件。
+
+#### 3. 全局安装 CLI 与桌面入口
+
+```bash
+npm i -g @token-trace/app
+token-trace
+```
+
+- 在非 CI 交互式终端执行 `npm i -g @token-trace/app` 时，`postinstall` 会自动调用 `--install --quiet` 创建原生桌面入口（任何异常均只输出提示且不阻断 `npm install`）。
+- 通过全局 `token-trace` 启动时会自动与已安装桌面副本执行双向高版本对齐：若全局包更新则静默升级桌面副本，若桌面副本已通过应用内更新升至更高版本则自动转发执行桌面副本。
+- 若仅需命令行工具、不希望创建或自动同步桌面快捷方式，可设置环境变量 `TOKEN_TRACE_NO_DESKTOP=1`：
+  ```bash
+  TOKEN_TRACE_NO_DESKTOP=1 npm i -g @token-trace/app
+  ```
+
+#### 4. 卸载原生桌面集成
+
+```bash
+npx @token-trace/app --uninstall
+# 或已全局安装时：
+token-trace --uninstall
+```
+
+幂等移除系统桌面快捷方式、应用包与安装目录（保留用户历史数据与设置）。
+
+#### 5. 应用内自动更新
+
+- 应用启动时默认按 6 小时冷却自动检查新版本（可在设置面板开关自动检查，也可点击顶栏版本标识或设置页「立即检查更新」手动触发）。
+- 优先查询 `https://registry.npmjs.org`，网络受限或超时时自动回退至 `https://registry.npmmirror.com`。
+- 发现新版本后需经用户点击确认才会开始下载；下载完成后先在内存中校验 `SHA-512` 完整性摘要，再执行原子替换并重启（若当前运行于 `npx` 临时缓存或只读目录，则自动安装至原生桌面应用目录后启动新版本）。
+
+### 下载预编译二进制（GitHub Releases 离线归档）
+
+如需离线分发或不使用 Node.js，可前往项目的 **GitHub Releases** 页面下载对应系统与 CPU 架构的归档包以及校验清单 `SHA256SUMS.txt`：
 
 | 平台 | CPU 架构 | 发布文件名 | 安装内容 / 可执行文件 |
 | :--- | :--- | :--- | :--- |
@@ -107,18 +161,22 @@
 cargo build --release --locked --bin token-trace
 ```
 
-本地命令行自检（只读扫描并输出 JSON 汇总）：
+本地命令行自检（查看版本号或只读扫描并输出 JSON 汇总）：
 
 ```bash
+./target/release/token-trace --version
 ./target/release/token-trace --verify-local --json
 ```
 
-## 发布流程（GitHub Actions）
+## 发布流程（GitHub Actions 双通道零密钥发布）
 
-所有多平台构建与发布逻辑集中在单一工作流 [.github/workflows/release.yml](.github/workflows/release.yml) 中，仅依赖 GitHub 内置令牌（零外部 Secrets）：
+所有多平台构建、GitHub Releases 与 npm OIDC Trusted Publishing 逻辑集中在单一工作流 [.github/workflows/release.yml](.github/workflows/release.yml) 中，全程**零外部 Secrets**（不使用静态 `NPM_TOKEN` 或签名证书密钥）：
 
-- **手动演练（`workflow_dispatch`）**：在任意非 `v*` 分支手动触发 `Release` 工作流，将编译并校验全部 6 个目标平台，生成 6 个归档包和 `SHA256SUMS.txt`，打包为可下载的 `token-trace-release-assets` 工作流产物，**不会**创建或修改任何 GitHub Release。
-- **正式发布（推送 `v*` 标签）**：推送匹配 `v*` 的标签（例如 `git tag v0.1.1 && git push origin v0.1.1`；包含 `-` 的预发布标签如 `v0.1.1-rc.1` 会自动标记为 Pre-release），工作流在全部 6 个平台编译与校验通过后自动创建或幂等更新对应 GitHub Release，附带自动生成的 Release Notes 与全部 7 个发布文件。
+- **版本一致性强校验**：工作流严格校验 `Cargo.toml` `[workspace.package].version`、全部 7 个 `npm/*/package.json`（含 `@token-trace/app` 的精确 `optionalDependencies`）以及 `v*` 标签去掉前缀后的版本号完全一致，不一致时立即失败（`exit 1`）并阻断所有发布。
+- **手动演练（`workflow_dispatch`）**：在任意非 `v*` 分支手动触发 `Release` 工作流，将编译并校验全部 6 个目标平台，生成 6 个 GitHub Release 归档包 + `SHA256SUMS.txt`（上传为 `token-trace-release-assets`），同时通过 `pack-npm` 打包并离线校验全部 7 个 `@token-trace/*` `.tgz` 包（上传为 `token-trace-npm-tarballs`），**不会**创建或修改任何 GitHub Release，也**不会**执行 `npm publish`。
+- **正式发布（推送 `v*` 标签）**：推送匹配 `v*` 的标签（例如 `git tag v0.2.0 && git push origin v0.2.0`；包含 `-` 的预发布标签如 `v0.2.0-rc.1` 会自动标记为 GitHub Pre-release 并以 npm `--tag next` 发布），工作流在全部 6 个平台构建、`bundle` 与 `pack-npm` 校验通过后：
+  1. 自动创建或幂等更新对应 GitHub Release，附带自动生成的 Release Notes、6 个归档包与 `SHA256SUMS.txt`。
+  2. 通过 npm OIDC Trusted Publishing（`permissions: id-token: write`、`Node.js >= 22.14`、`npm >= 11.5.1`、`--provenance --access public`）按序幂等发布：先发布全部 6 个 `@token-trace/<os>-<arch>` 平台包，轮询确认全部 6 个平台包在 `registry.npmjs.org` 可解析后，最后发布 `@token-trace/app`。
 
 ## 技术栈
 

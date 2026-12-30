@@ -6,6 +6,7 @@ use token_trace_engine::ThemeMode;
 
 use crate::state::TokenTraceApp;
 use crate::theme::TokenPalette;
+use crate::updater::UpdateUiState;
 
 /// Renders the right-side Settings & Data Sources sheet (`ui.sheet("settings")`).
 pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &TokenPalette) {
@@ -18,19 +19,25 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
     let mut next_theme = app.settings.theme;
     let mut next_unit = app.settings.unit_mode;
     let mut next_default_range = app.settings.default_time_range;
+    let mut next_auto_check = app.settings.auto_check_updates;
     let mut remove_idx: Option<usize> = None;
     let mut add_typed_path = false;
     let mut browse_folder = false;
     let mut reset_cache = false;
+    let mut do_manual_update_check = false;
+    let mut do_open_update_dialog = false;
     let mut close_sheet = false;
 
     let custom_paths = app.settings.custom_scan_paths.clone();
     let stats = app.snapshot.scan_stats.clone();
     let settings_file_display = app.settings_path.display().to_string();
+    let update_state = app.update_state.clone();
+    let is_update_busy = update_state.is_busy();
+    let available_release = update_state.available_release().cloned();
 
     ui.sheet("settings")
         .title("设置与数据源")
-        .description("配置界面外观、数字单位、自定义扫描目录与本地增量索引缓存")
+        .description("配置界面外观、数字单位、软件更新、自定义扫描目录与本地增量索引缓存")
         .side(Side::Right)
         .size(480)
         .children(|ui| {
@@ -115,7 +122,107 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                             });
                     });
 
-                // Section 2: Custom Scan Paths
+                // Section 2: Software Updates
+                ui.column()
+                    .w_fill()
+                    .p(14)
+                    .gap(10)
+                    .bg(palette.surface)
+                    .border(1, palette.border)
+                    .rounded(10)
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .justify_between()
+                            .items_center()
+                            .children(|ui| {
+                                ui.text("软件更新")
+                                    .font_semibold()
+                                    .text_color(palette.text_primary);
+                                ui.badge(concat!("v", env!("CARGO_PKG_VERSION")))
+                                    .tone(Tone::Accent);
+                            });
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.switch(&mut next_auto_check, "自动检查更新");
+                            ui.text("启动加载完成后异步检查新版本（6 小时冷却间隔，零遥测；仅在您确认后下载更新包）")
+                                .text_size(11.5)
+                                .muted();
+                        });
+
+                        let (status_text, status_color) = match &update_state {
+                            UpdateUiState::Idle => ("未检查".to_string(), palette.text_muted),
+                            UpdateUiState::Checking => ("检查中…".to_string(), palette.accent),
+                            UpdateUiState::UpToDate => ("已是最新版本".to_string(), palette.success),
+                            UpdateUiState::Available(r) => (
+                                format!("发现新版本 v{}", r.version),
+                                palette.accent,
+                            ),
+                            UpdateUiState::Downloading { release, .. } => (
+                                format!("正在下载 v{}…", release.version),
+                                palette.accent,
+                            ),
+                            UpdateUiState::VerifyingAndApplying { release } => (
+                                format!("正在校验 SHA-512 并更新至 v{}…", release.version),
+                                palette.accent,
+                            ),
+                            UpdateUiState::Restarting { release, .. } => (
+                                format!("正在重启至 v{}…", release.version),
+                                palette.success,
+                            ),
+                            UpdateUiState::Failed { message, .. } => (
+                                format!("更新检查失败: {message}"),
+                                palette.danger,
+                            ),
+                        };
+
+                        ui.row()
+                            .w_fill()
+                            .p(9)
+                            .gap(8)
+                            .bg(palette.surface_elevated)
+                            .rounded(6)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text("当前状态:")
+                                    .text_size(11.5)
+                                    .muted();
+                                ui.text(&status_text)
+                                    .text_size(11.5)
+                                    .font_medium()
+                                    .text_color(status_color)
+                                    .w_fill();
+                            });
+
+                        ui.row()
+                            .w_fill()
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                if ui
+                                    .button("立即检查更新")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Refresh)
+                                    .disabled(is_update_busy)
+                                    .clicked()
+                                {
+                                    do_manual_update_check = true;
+                                }
+                                if let Some(ref rel) = available_release
+                                    && ui
+                                        .button(format!("更新至 v{}", rel.version))
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Download)
+                                        .clicked()
+                                {
+                                    do_open_update_dialog = true;
+                                }
+                            });
+                    });
+
+                // Section 3: Custom Scan Paths
                 ui.column()
                     .w_fill()
                     .p(14)
@@ -302,6 +409,16 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
     if next_default_range != app.settings.default_time_range {
         app.settings.default_time_range = next_default_range;
         app.persist_settings();
+    }
+    if next_auto_check != app.settings.auto_check_updates {
+        app.set_auto_check_updates(next_auto_check);
+    }
+    if do_manual_update_check {
+        app.trigger_manual_update_check();
+    }
+    if do_open_update_dialog {
+        ui.close_dialog("settings");
+        ui.open_dialog("auto-update");
     }
     if add_typed_path {
         let typed = std::mem::take(&mut app.new_custom_path_input);

@@ -1,0 +1,30 @@
+{
+  "name": "@token-trace/linux-arm64",
+  "version": "0.2.0",
+  "description": "Platform binary distribution package for Token Trace (Linux arm64)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wakefun/token-trace.git"
+  },
+  "homepage": "https://github.com/wakefun/token-trace#readme",
+  "bugs": {
+    "url": "https://github.com/wakefun/token-trace/issues"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "bin/token-trace",
+    "assets/icon.png",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

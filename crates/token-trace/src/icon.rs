@@ -15,6 +15,11 @@ const TARGET_SIZE: u32 = 256;
 
 static BRAND_ICON: OnceLock<Bitmap> = OnceLock::new();
 
+/// Returns the raw embedded `1024×1024` Token Trace brand icon PNG bytes.
+pub fn icon_png_bytes() -> &'static [u8] {
+    ICON_PNG_BYTES
+}
+
 /// Returns a static reference to the cached `256×256` Token Trace orbital brand icon.
 pub fn brand_icon_bitmap() -> &'static Bitmap {
     BRAND_ICON.get_or_init(decode_brand_icon)
@@ -101,6 +106,19 @@ mod tests {
     mod win_res;
 
     const ICON_ICO_BYTES: &[u8] = include_bytes!("../../../assets/icon.ico");
+
+    #[test]
+    fn icon_png_bytes_has_valid_png_signature() {
+        let bytes = icon_png_bytes();
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "embedded icon must begin with the 8-byte PNG signature"
+        );
+        assert!(
+            bytes.len() > 1024,
+            "embedded 1024x1024 PNG icon should have non-trivial byte length"
+        );
+    }
 
     #[test]
     fn brand_icon_decodes_to_256x256_with_non_empty_alpha_and_stable_cache() {

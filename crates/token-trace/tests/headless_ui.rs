@@ -594,6 +594,7 @@ fn overview_dark_light_units_variants_cross_filters_and_settings() {
         unit_mode: UnitMode::Km,
         custom_scan_paths: vec![],
         default_time_range: TimeRangePreset::Last30d,
+        ..Default::default()
     };
 
     let app = TokenTraceApp::with_snapshot(
@@ -1147,6 +1148,7 @@ fn real_local_antigravity_end_to_end_zero_sidecars_warm_cache_and_ui_snapshot() 
             unit_mode: UnitMode::Km,
             custom_scan_paths: vec![],
             default_time_range: TimeRangePreset::Last30d,
+            ..Default::default()
         },
         settings_path,
         None,
@@ -1356,4 +1358,537 @@ fn topbar_renders_brand_logo_image_and_fits_minimum_window_width() {
         h.frame();
         assert_eq!(h.app.settings.theme, ThemeMode::Light);
     }
+}
+
+struct LoopbackUpdateTestServer {
+    base_url: String,
+    tgz_hits: Arc<std::sync::atomic::AtomicUsize>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackUpdateTestServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        listener.set_nonblocking(true).expect("set_nonblocking");
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let tgz_hits = Arc::new(AtomicUsize::new(0));
+        let tgz_hits_clone = Arc::clone(&tgz_hits);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+
+        let handle = std::thread::spawn(move || {
+            while !shutdown_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let req_str = String::from_utf8_lossy(&buf);
+                        let path = req_str
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path.ends_with(".tgz") {
+                            tgz_hits_clone.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let (code, ctype, body) = handler(path);
+                        let reason = match code {
+                            200 => "OK",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url,
+            tgz_hits,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn tgz_download_hits(&self) -> usize {
+        self.tgz_hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for LoopbackUpdateTestServer {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wait_until_updater_idle_or_settled(
+    h: &mut Harness<TokenTraceApp>,
+    predicate: impl Fn(&TokenTraceApp) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if h.app.poll_updater_events() {
+            h.frame();
+        }
+        if predicate(&h.app) {
+            h.frame();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.app.poll_updater_events();
+    h.frame();
+    assert!(
+        predicate(&h.app),
+        "timed out waiting for updater state transition; current state = {:?}",
+        h.app.update_state
+    );
+}
+
+#[test]
+fn settings_sheet_auto_update_switch_persists_and_manual_check_updates_status() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use std::sync::Mutex;
+    use token_trace::{UpdateUiState, UpdaterEndpoints};
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    let remote_version = Arc::new(Mutex::new("0.1.1".to_string()));
+    let remote_version_srv = Arc::clone(&remote_version);
+    let sample_integrity = format!("sha512-{}", BASE64_STANDARD.encode([0x5Au8; 64]));
+    let int_srv = sample_integrity.clone();
+
+    let primary = LoopbackUpdateTestServer::start(move |path| {
+        if path == "/@token-trace/win32-x64/latest" {
+            let ver = remote_version_srv.lock().unwrap().clone();
+            (
+                200,
+                "application/json",
+                format!(
+                    r#"{{"version":"{ver}","dist":{{"tarball":"http://127.0.0.1:9/pkg.tgz","integrity":"{int_srv}"}}}}"#
+                )
+                .into_bytes(),
+            )
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    });
+    let mirror = LoopbackUpdateTestServer::start(|_| (500, "application/json", b"{}".to_vec()));
+
+    let mut app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings::default(),
+        settings_path.clone(),
+        Some(fixed_now().timestamp_millis()),
+    );
+    app.updater.config_mut().endpoints =
+        UpdaterEndpoints::for_loopback_test(&primary.base_url, &mirror.base_url);
+    app.updater.config_mut().package_name = Some("@token-trace/win32-x64".to_string());
+    app.updater.config_mut().running_version = "0.1.1".to_string();
+
+    let mut h = make_harness(app);
+
+    // Open Settings sheet and inspect `软件更新` section.
+    h.click(Role::Button, "设置");
+    h.frame();
+    assert!(h.find(Role::Label, "软件更新").is_some());
+    assert!(h.find(Role::Label, "未检查").is_some());
+    assert!(h.app.settings.auto_check_updates);
+
+    // Toggle `自动检查更新` switch off -> persists immediately to settings.json.
+    h.click(Role::Switch, "自动检查更新");
+    h.frame();
+    assert!(!h.app.settings.auto_check_updates);
+    assert!(!load_settings_from(&settings_path).auto_check_updates);
+
+    // Toggle back on -> persists immediately.
+    h.click(Role::Switch, "自动检查更新");
+    h.frame();
+    assert!(h.app.settings.auto_check_updates);
+    assert!(load_settings_from(&settings_path).auto_check_updates);
+
+    // 1. Click `立即检查更新` when server reports current version -> status shows `已是最新版本`.
+    h.click(Role::Button, "立即检查更新");
+    h.frame();
+    wait_until_updater_idle_or_settled(&mut h, |app| {
+        matches!(app.update_state, UpdateUiState::UpToDate)
+    });
+    assert!(h.find(Role::Label, "已是最新版本").is_some());
+    assert_eq!(primary.tgz_download_hits(), 0);
+
+    // 2. Bump remote version to 0.2.0 and click `立即检查更新` again -> shows `发现新版本 v0.2.0` + `更新至 v0.2.0` button!
+    *remote_version.lock().unwrap() = "0.2.0".to_string();
+    h.click(Role::Button, "立即检查更新");
+    h.frame();
+    wait_until_updater_idle_or_settled(&mut h, |app| {
+        matches!(app.update_state, UpdateUiState::Available(_))
+    });
+    assert!(h.find(Role::Label, "发现新版本 v0.2.0").is_some());
+    assert!(h.find(Role::Button, "更新至 v0.2.0").is_some());
+    assert_eq!(
+        primary.tgz_download_hits(),
+        0,
+        "checking for update must never download .tgz automatically"
+    );
+}
+
+#[test]
+fn topbar_update_capsule_is_non_intrusive_and_fits_1024x680_minimum_width() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use token_trace::{RegistrySource, ReleaseInfo, UpdateUiState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    let release = ReleaseInfo {
+        version: "0.2.0".to_string(),
+        package_name: "@token-trace/win32-x64".to_string(),
+        tarball_url: "http://127.0.0.1:9/pkg.tgz".to_string(),
+        integrity: format!("sha512-{}", BASE64_STANDARD.encode([0x11u8; 64])),
+        expected_sha512: [0x11u8; 64],
+        source: RegistrySource::Primary,
+    };
+
+    for (width, height) in [(1360u32, 860u32), (1024u32, 680u32)] {
+        let mut app = TokenTraceApp::with_snapshot(
+            Arc::clone(&snap),
+            AppSettings::default(),
+            settings_path.clone(),
+            Some(fixed_now().timestamp_millis()),
+        );
+        app.update_state = UpdateUiState::Available(release.clone());
+
+        let mut h = make_harness_with_size(app, width, height);
+        assert_frame_non_blank(h.snapshot());
+
+        // No unsolicited modal opens automatically when an update is detected.
+        assert!(
+            h.find(Role::Button, "下载并重启更新").is_none(),
+            "detecting an update must NOT open an unsolicited modal dialog"
+        );
+
+        let update_btn = h
+            .find(Role::Button, "有新版本 v0.2.0")
+            .expect("titlebar update capsule must be visible");
+        let theme_btn = h
+            .find(Role::Button, "跟随系统")
+            .expect("titlebar 跟随系统 button must be visible");
+        let settings_btn = h
+            .find(Role::Button, "设置")
+            .expect("titlebar 设置 button must be visible");
+
+        assert!(
+            update_btn.rect().x >= 0.0 && update_btn.rect().x + update_btn.rect().w <= width as f32,
+            "update capsule overflowed {width}px width: {:?}",
+            update_btn.rect()
+        );
+        assert!(
+            theme_btn.rect().x + theme_btn.rect().w <= width as f32,
+            "theme button overflowed {width}px width: {:?}",
+            theme_btn.rect()
+        );
+        assert!(
+            settings_btn.rect().x + settings_btn.rect().w <= width as f32,
+            "settings button overflowed {width}px width: {:?}",
+            settings_btn.rect()
+        );
+
+        // Verify all three controls are genuinely clickable at this viewport size.
+        h.click(Role::Button, "跟随系统");
+        h.frame();
+        assert_eq!(h.app.settings.theme, ThemeMode::Light);
+
+        h.click(Role::Button, "设置");
+        h.frame();
+        assert!(h.find(Role::Label, "软件更新").is_some());
+        h.click(Role::Button, "完成");
+        h.frame();
+
+        h.click(Role::Button, "有新版本 v0.2.0");
+        h.frame();
+        // Clicking the update capsule opens the confirmation dialog without downloading yet.
+        assert!(h.find(Role::Button, "下载并重启更新").is_some());
+    }
+}
+
+struct MockProcessLauncher {
+    launched: std::sync::Mutex<Vec<token_trace::RelaunchTarget>>,
+}
+
+impl MockProcessLauncher {
+    fn new() -> Self {
+        Self {
+            launched: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn targets(&self) -> Vec<token_trace::RelaunchTarget> {
+        self.launched.lock().unwrap().clone()
+    }
+}
+
+impl token_trace::ProcessLauncher for MockProcessLauncher {
+    fn launch(&self, target: &token_trace::RelaunchTarget) -> Result<(), String> {
+        self.launched.lock().unwrap().push(target.clone());
+        Ok(())
+    }
+}
+
+fn build_synthetic_host_tgz(new_exe_bytes: &[u8]) -> (Vec<u8>, String, [u8; 64]) {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use sha2::{Digest, Sha512};
+    use std::io::Write;
+    use token_trace::UpdaterPlatform;
+
+    let mut tar_builder = tar::Builder::new(Vec::new());
+    let mut append_file = |path: &str, mode: u32, data: &[u8]| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(mode);
+        header.set_cksum();
+        tar_builder.append_data(&mut header, path, data).unwrap();
+    };
+
+    match UpdaterPlatform::current() {
+        UpdaterPlatform::Windows => {
+            append_file("package/bin/token-trace.exe", 0o755, new_exe_bytes);
+        }
+        UpdaterPlatform::MacOs => {
+            append_file(
+                "package/Token Trace.app/Contents/Info.plist",
+                0o644,
+                b"<plist>0.2.0</plist>",
+            );
+            append_file(
+                "package/Token Trace.app/Contents/MacOS/token-trace",
+                0o755,
+                new_exe_bytes,
+            );
+        }
+        UpdaterPlatform::Linux => {
+            append_file("package/bin/token-trace", 0o755, new_exe_bytes);
+        }
+    }
+
+    let tar_bytes = tar_builder.into_inner().unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&tar_bytes).unwrap();
+    let tgz = gz.finish().unwrap();
+    let sha: [u8; 64] = Sha512::digest(&tgz).into();
+    let integrity = format!("sha512-{}", BASE64_STANDARD.encode(sha));
+    (tgz, integrity, sha)
+}
+
+#[test]
+fn update_dialog_end_to_end_click_to_download_verify_hot_swap_relaunch_and_integrity_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use token_trace::{
+        InstallOptions, InstallPaths, RegistrySource, RelaunchTarget, ReleaseInfo,
+        UpdateApplyContext, UpdateUiState, UpdaterEndpoints, UpdaterPlatform,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    let snap = build_rich_fixture_snapshot();
+
+    // Prepare isolated fake installed binary/bundle for the current OS inside TempDir.
+    let (current_exe, expected_relaunch) = match UpdaterPlatform::current() {
+        UpdaterPlatform::Windows => {
+            let app_dir = dir.path().join("installed-win");
+            std::fs::create_dir_all(&app_dir).unwrap();
+            let exe = app_dir.join("token-trace.exe");
+            std::fs::write(&exe, b"old-binary-v0.1.1").unwrap();
+            (exe.clone(), RelaunchTarget::Executable(exe))
+        }
+        UpdaterPlatform::MacOs => {
+            let bundle = dir.path().join("Applications").join("Token Trace.app");
+            let macos = bundle.join("Contents").join("MacOS");
+            std::fs::create_dir_all(&macos).unwrap();
+            std::fs::write(
+                bundle.join("Contents").join("Info.plist"),
+                b"<plist>0.1.1</plist>",
+            )
+            .unwrap();
+            let exe = macos.join("token-trace");
+            std::fs::write(&exe, b"old-binary-v0.1.1").unwrap();
+            (exe, RelaunchTarget::MacOsBundle(bundle))
+        }
+        UpdaterPlatform::Linux => {
+            let app_dir = dir.path().join("installed-linux");
+            std::fs::create_dir_all(&app_dir).unwrap();
+            let exe = app_dir.join("token-trace");
+            std::fs::write(&exe, b"old-binary-v0.1.1").unwrap();
+            (exe.clone(), RelaunchTarget::Executable(exe))
+        }
+    };
+
+    let (valid_tgz, integrity, expected_sha) = build_synthetic_host_tgz(b"new-binary-v0.2.0");
+    let mut tampered_tgz = valid_tgz.clone();
+    tampered_tgz[0] ^= 0xFF;
+
+    // First download returns tampered bytes (triggering SHA-512 failure + retry UI);
+    // second download returns the valid archive (passing SHA-512 -> hot-swap -> mock relaunch).
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let attempt_srv = Arc::clone(&attempt);
+    let tampered_srv = tampered_tgz.clone();
+    let valid_srv = valid_tgz.clone();
+    let primary = LoopbackUpdateTestServer::start(move |path| {
+        if path == "/token-trace-0.2.0.tgz" {
+            let n = attempt_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (200, "application/octet-stream", tampered_srv.clone())
+            } else {
+                (200, "application/octet-stream", valid_srv.clone())
+            }
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    });
+    let mirror = LoopbackUpdateTestServer::start(|_| (500, "application/json", b"{}".to_vec()));
+
+    let release = ReleaseInfo {
+        version: "0.2.0".to_string(),
+        package_name: "@token-trace/win32-x64".to_string(),
+        tarball_url: format!("{}/token-trace-0.2.0.tgz", primary.base_url),
+        integrity,
+        expected_sha512: expected_sha,
+        source: RegistrySource::Primary,
+    };
+
+    let launcher = Arc::new(MockProcessLauncher::new());
+    let mut app = TokenTraceApp::with_snapshot(
+        snap,
+        AppSettings::default(),
+        settings_path,
+        Some(fixed_now().timestamp_millis()),
+    );
+    app.updater.config_mut().endpoints =
+        UpdaterEndpoints::for_loopback_test(&primary.base_url, &mirror.base_url);
+    app.updater.config_mut().running_version = "0.1.1".to_string();
+    app.updater.config_mut().apply_context = Some(UpdateApplyContext {
+        current_exe: current_exe.clone(),
+        platform: UpdaterPlatform::current(),
+        staging_root: dir.path().join("stage"),
+        install_paths: InstallPaths::for_test_root(dir.path()),
+        install_options: InstallOptions {
+            quiet: true,
+            run_macos_codesign: false,
+        },
+        launcher: launcher.clone(),
+    });
+    app.update_state = UpdateUiState::Available(release.clone());
+
+    let mut h = make_harness(app);
+
+    // 1. Before clicking titlebar capsule, zero bytes downloaded and dialog is closed.
+    assert_eq!(primary.tgz_download_hits(), 0);
+    assert!(h.find(Role::Button, "下载并重启更新").is_none());
+
+    // 2. Render intermediate Downloading & Verifying visual states to verify progress bar & status text.
+    h.click(Role::Button, "有新版本 v0.2.0");
+    h.frame();
+    assert!(h.find(Role::Label, "v0.1.1 → v0.2.0").is_some());
+    assert!(h.find(Role::Button, "下载并重启更新").is_some());
+    assert_eq!(primary.tgz_download_hits(), 0);
+
+    h.app.update_state = UpdateUiState::Downloading {
+        release: release.clone(),
+        downloaded_bytes: 2 * 1024 * 1024,
+        total_bytes: Some(4 * 1024 * 1024),
+    };
+    h.frame();
+    assert!(
+        h.find(Role::Label, "已下载 2.00 MB / 4.00 MB (50%)")
+            .is_some()
+    );
+
+    h.app.update_state = UpdateUiState::VerifyingAndApplying {
+        release: release.clone(),
+    };
+    h.frame();
+    assert!(
+        h.find(Role::Label, "正在校验 SHA-512 完整性并替换应用文件…")
+            .is_some()
+    );
+
+    // 3. Restore Available state and click `下载并重启更新` -> first attempt hits tampered bytes!
+    h.app.update_state = UpdateUiState::Available(release);
+    h.frame();
+    h.click(Role::Button, "下载并重启更新");
+    h.frame();
+
+    wait_until_updater_idle_or_settled(&mut h, |app| {
+        matches!(app.update_state, UpdateUiState::Failed { .. })
+    });
+    assert_eq!(primary.tgz_download_hits(), 1);
+    assert!(!h.app.restart_requested);
+    assert!(h.find(Role::Label, "更新失败").is_some());
+    assert!(h.find(Role::Button, "重试").is_some());
+    assert!(h.find(Role::Button, "关闭").is_some());
+    assert_eq!(
+        std::fs::read(&current_exe).unwrap(),
+        b"old-binary-v0.1.1",
+        "failed SHA-512 check must leave installed binary untouched"
+    );
+    assert!(launcher.targets().is_empty());
+
+    // 4. Click `重试` -> second download returns valid `.tgz` -> SHA-512 passes -> hot-swap -> mock relaunch!
+    h.click(Role::Button, "重试");
+    h.frame();
+
+    wait_until_updater_idle_or_settled(&mut h, |app| app.restart_requested);
+    assert_eq!(primary.tgz_download_hits(), 2);
+    assert!(matches!(
+        h.app.update_state,
+        UpdateUiState::Restarting { .. }
+    ));
+    assert_eq!(std::fs::read(&current_exe).unwrap(), b"new-binary-v0.2.0");
+    assert_eq!(launcher.targets(), vec![expected_relaunch]);
 }

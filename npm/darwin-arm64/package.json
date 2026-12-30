@@ -1,0 +1,29 @@
+{
+  "name": "@token-trace/darwin-arm64",
+  "version": "0.2.0",
+  "description": "Platform binary distribution package for Token Trace (macOS arm64)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wakefun/token-trace.git"
+  },
+  "homepage": "https://github.com/wakefun/token-trace#readme",
+  "bugs": {
+    "url": "https://github.com/wakefun/token-trace/issues"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "Token Trace.app",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

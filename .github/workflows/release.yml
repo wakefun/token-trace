@@ -41,6 +41,7 @@ jobs:
             bin_name: token-trace.exe
             asset_name: token-trace-windows-x86_64.zip
             artifact_name: release-windows-x86_64
+            npm_pkg_dir: win32-x64
             archive_type: zip
             native: true
             expected_arch: "0x8664"
@@ -52,6 +53,7 @@ jobs:
             bin_name: token-trace.exe
             asset_name: token-trace-windows-aarch64.zip
             artifact_name: release-windows-aarch64
+            npm_pkg_dir: win32-arm64
             archive_type: zip
             native: false
             expected_arch: "0xAA64"
@@ -63,6 +65,7 @@ jobs:
             bin_name: token-trace
             asset_name: token-trace-macos-dual
             artifact_name: release-macos-dual
+            npm_pkg_dir: darwin-dual
             archive_type: dmg
             native: true
             expected_arch: universal-pair
@@ -74,6 +77,7 @@ jobs:
             bin_name: token-trace
             asset_name: token-trace-linux-x86_64.tar.gz
             artifact_name: release-linux-x86_64
+            npm_pkg_dir: linux-x64
             archive_type: tar.gz
             native: true
             expected_arch: "Advanced Micro Devices X86-64"
@@ -85,6 +89,7 @@ jobs:
             bin_name: token-trace
             asset_name: token-trace-linux-aarch64.tar.gz
             artifact_name: release-linux-aarch64
+            npm_pkg_dir: linux-arm64
             archive_type: tar.gz
             native: false
             expected_arch: AArch64
@@ -92,6 +97,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml, npm manifests, and tag version parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/verify-npm-packages.mjs --manifests-only --expected-tag "${GITHUB_REF_NAME}"
+          else
+            node scripts/verify-npm-packages.mjs --manifests-only
+          fi
 
       - name: Ensure MSVC ARM64 build tools are installed
         if: matrix.target == 'aarch64-pc-windows-msvc'
@@ -133,6 +148,49 @@ jobs:
             }
           }
           Write-Host "Verified Microsoft.VisualStudio.Component.VC.Tools.ARM64 at: $arm64Path"
+
+      - name: Ensure LLVM clang.exe is on PATH for ARM64 ring build
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            $candidates = @("C:\Program Files\LLVM\bin")
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              $vsInstallPath = & $vswhere -latest -products * -property installationPath
+              if ($vsInstallPath) {
+                $candidates += @(
+                  (Join-Path $vsInstallPath "VC\Tools\Llvm\x64\bin"),
+                  (Join-Path $vsInstallPath "VC\Tools\Llvm\bin")
+                )
+              }
+            }
+            $foundDir = $null
+            foreach ($dir in $candidates) {
+              if (Test-Path (Join-Path $dir "clang.exe")) {
+                $foundDir = $dir
+                break
+              }
+            }
+            if (-not $foundDir) {
+              Write-Host "clang.exe not found in preinstalled locations; installing LLVM via Chocolatey..."
+              choco install llvm --no-progress -y
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (Test-Path "C:\Program Files\LLVM\bin\clang.exe") {
+                $foundDir = "C:\Program Files\LLVM\bin"
+              }
+            }
+            if (-not $foundDir) {
+              throw "LLVM clang.exe is required for aarch64-pc-windows-msvc ring cross-compilation but was not found"
+            }
+            Write-Host "Adding LLVM bin directory to GITHUB_PATH: $foundDir"
+            Add-Content -Path $env:GITHUB_PATH -Value $foundDir
+            $env:PATH = "$foundDir;$env:PATH"
+          }
+          & clang.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Linux ARM64 cross-compilation toolchain
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -343,7 +401,7 @@ jobs:
           print(f"Native Linux smoke check passed (total_requests={payload['total_requests']})")
           PY
 
-      - name: Package release archive (Windows)
+      - name: Package release archive and npm payload (Windows)
         if: matrix.archive_type == 'zip'
         shell: pwsh
         run: |
@@ -367,24 +425,30 @@ jobs:
             $zip.Dispose()
           }
 
-      - name: Package release disk images (macOS x86_64 & aarch64)
+          $npmDir = "npm-payload/${{ matrix.npm_pkg_dir }}"
+          New-Item -ItemType Directory -Force -Path $npmDir | Out-Null
+          Copy-Item -Force $bin (Join-Path $npmDir "${{ matrix.bin_name }}")
+
+      - name: Package release disk images and npm payloads (macOS x86_64 & aarch64)
         if: matrix.os_name == 'macos'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
+          mkdir -p dist npm-payload/darwin-x64 npm-payload/darwin-arm64
           bash scripts/package-macos-dmg.sh \
             x86_64-apple-darwin \
             x86_64 \
             "target/x86_64-apple-darwin/release/${{ matrix.bin_name }}" \
-            "dist/token-trace-macos-x86_64.dmg"
+            "dist/token-trace-macos-x86_64.dmg" \
+            "npm-payload/darwin-x64/Token-Trace-app.tar.gz"
           bash scripts/package-macos-dmg.sh \
             aarch64-apple-darwin \
             arm64 \
             "target/aarch64-apple-darwin/release/${{ matrix.bin_name }}" \
-            "dist/token-trace-macos-aarch64.dmg"
+            "dist/token-trace-macos-aarch64.dmg" \
+            "npm-payload/darwin-arm64/Token-Trace-app.tar.gz"
 
-      - name: Package release archive (Linux)
+      - name: Package release archive and npm payload (Linux)
         if: matrix.os_name == 'linux'
         shell: bash
         run: |
@@ -392,7 +456,7 @@ jobs:
           bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
           stage="${RUNNER_TEMP}/pkg-${{ matrix.target }}"
           rm -rf "${stage}"
-          mkdir -p "${stage}" dist
+          mkdir -p "${stage}" dist "npm-payload/${{ matrix.npm_pkg_dir }}"
           cp "${bin}" "${stage}/${{ matrix.bin_name }}"
           chmod 0755 "${stage}/${{ matrix.bin_name }}"
           tar -C "${stage}" -czf "dist/${{ matrix.asset_name }}" "${{ matrix.bin_name }}"
@@ -409,12 +473,21 @@ jobs:
             echo "::error::Expected mode 0755 (-rwxr-xr-x) on ${{ matrix.bin_name }}, got: ${mode_line}"
             exit 1
           fi
+          cp "dist/${{ matrix.asset_name }}" "npm-payload/${{ matrix.npm_pkg_dir }}/token-trace.tar.gz"
 
       - name: Upload target archive artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload npm payload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-payload-${{ matrix.label }}
+          path: npm-payload
           if-no-files-found: error
           retention-days: 14
 
@@ -478,9 +551,67 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  pack-npm:
+    name: Pack & Verify npm Tarballs
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+
+      - name: Download npm platform payloads
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-payload-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/npm-payloads
+
+      - name: Stage, pack, and verify all 7 @token-trace/* tarballs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Downloaded npm platform payloads:"
+          find "${RUNNER_TEMP}/npm-payloads" -maxdepth 3 -ls
+
+          verify_args=(
+            --tarballs-dir "${RUNNER_TEMP}/npm-tarballs"
+            --require-posix-modes
+            --require-macos-codesign
+          )
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/verify-npm-packages.mjs --manifests-only --expected-tag "${GITHUB_REF_NAME}"
+            verify_args+=(--expected-tag "${GITHUB_REF_NAME}")
+          else
+            node scripts/verify-npm-packages.mjs --manifests-only
+          fi
+
+          node scripts/stage-npm-packages.mjs \
+            --source-dir npm \
+            --payloads-dir "${RUNNER_TEMP}/npm-payloads" \
+            --stage-dir "${RUNNER_TEMP}/npm-stage" \
+            --out-dir "${RUNNER_TEMP}/npm-tarballs" \
+            --icon assets/icon.png
+
+          node scripts/verify-npm-packages.mjs "${verify_args[@]}"
+
+      - name: Upload packed npm tarballs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: token-trace-npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs/*
+          if-no-files-found: error
+          retention-days: 30
+
   publish:
     name: Publish GitHub Release
-    needs: bundle
+    needs: [bundle, pack-npm]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -495,26 +626,12 @@ jobs:
           name: token-trace-release-assets
           path: dist
 
-      - name: Verify checksums and tag version
+      - name: Verify checksums and enforce tag version parity
         shell: bash
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c SHA256SUMS.txt)
-
-          tag="${GITHUB_REF_NAME}"
-          tag_version="${tag#v}"
-          cargo_version="$(python3 - <<'PY'
-          import tomllib
-
-          with open("Cargo.toml", "rb") as fh:
-              data = tomllib.load(fh)
-          print(data["workspace"]["package"]["version"])
-          PY
-          )"
-          echo "Release tag '${tag}' (version '${tag_version}') vs Cargo.toml workspace version '${cargo_version}'"
-          if [[ "${tag_version}" != "${cargo_version}" ]]; then
-            echo "::warning::Tag '${tag}' (${tag_version}) differs from [workspace.package].version (${cargo_version}) in Cargo.toml"
-          fi
+          node scripts/verify-npm-packages.mjs --manifests-only --expected-tag "${GITHUB_REF_NAME}"
 
       - name: Create or update GitHub Release
         shell: bash
@@ -551,3 +668,214 @@ jobs:
             echo "Creating GitHub Release ${tag}..."
             gh release create "${create_args[@]}"
           fi
+
+  publish-npm:
+    name: Publish npm Packages (OIDC)
+    needs: [build, bundle, pack-npm]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js for npm OIDC Trusted Publishing
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+
+      - name: Verify Node.js >= 22.14, npm >= 11.5.1, and zero static auth tokens
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset NPM_TOKEN NODE_AUTH_TOKEN
+
+          if [[ -f "${HOME}/.npmrc" ]] && grep -q "_authToken" "${HOME}/.npmrc"; then
+            echo "::error::Unexpected _authToken in ${HOME}/.npmrc; static tokens conflict with npm OIDC Trusted Publishing"
+            exit 1
+          fi
+
+          node_ver="$(node -p "process.versions.node")"
+          echo "Detected Node.js: v${node_ver}"
+          node -e '
+            const [maj, min] = process.versions.node.split(".").map(Number);
+            if (maj < 22 || (maj === 22 && min < 14)) {
+              console.error(`Node.js >= 22.14 required for npm OIDC, got ${process.versions.node}`);
+              process.exit(1);
+            }
+          '
+
+          npm_ver="$(npm --version)"
+          echo "Initial npm version: ${npm_ver}"
+          needs_upgrade="$(node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map((n) => parseInt(n, 10));
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            process.stdout.write(ok ? "0" : "1");
+          ' "${npm_ver}")"
+
+          if [[ "${needs_upgrade}" == "1" ]]; then
+            echo "Upgrading global npm to >= 11.5.1 for native OIDC Trusted Publishing..."
+            npm install -g "npm@>=11.5.1"
+            npm_prefix_bin="$(npm prefix -g)/bin"
+            if [[ -d "${npm_prefix_bin}" ]]; then
+              echo "${npm_prefix_bin}" >> "${GITHUB_PATH}"
+              export PATH="${npm_prefix_bin}:${PATH}"
+            fi
+            hash -r
+          fi
+
+          final_npm_ver="$(npm --version)"
+          echo "Verified npm version: ${final_npm_ver} ($(command -v npm))"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map((n) => parseInt(n, 10));
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) {
+              console.error(`npm >= 11.5.1 required for OIDC Trusted Publishing, got ${process.argv[1]}`);
+              process.exit(1);
+            }
+          ' "${final_npm_ver}"
+
+      - name: Download verified npm tarballs
+        uses: actions/download-artifact@v4
+        with:
+          name: token-trace-npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs
+
+      - name: Re-verify npm tarballs and tag version parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/verify-npm-packages.mjs \
+            --tarballs-dir "${RUNNER_TEMP}/npm-tarballs" \
+            --require-posix-modes \
+            --require-macos-codesign \
+            --expected-tag "${GITHUB_REF_NAME}"
+
+      - name: Publish 6 platform packages first and @token-trace/app strictly last via OIDC
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset NPM_TOKEN NODE_AUTH_TOKEN
+
+          REGISTRY="https://registry.npmjs.org"
+          TARBALL_DIR="${RUNNER_TEMP}/npm-tarballs"
+          MANIFEST_PATH="${TARBALL_DIR}/pack-manifest.json"
+
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if [[ "${version}" == *-* ]]; then
+            dist_tag="next"
+          else
+            dist_tag="latest"
+          fi
+          echo "Publishing @token-trace/* version ${version} with dist-tag '${dist_tag}' via OIDC Trusted Publishing..."
+
+          is_version_published() {
+            local pkg="$1"
+            local ver="$2"
+            local out err rc stdout_val stderr_val
+            out="$(mktemp)"
+            err="$(mktemp)"
+            set +e
+            npm view "${pkg}@${ver}" version --registry "${REGISTRY}" >"${out}" 2>"${err}"
+            rc=$?
+            set -e
+            stdout_val="$(tr -d '[:space:]' < "${out}")"
+            stderr_val="$(cat "${err}")"
+            rm -f "${out}" "${err}"
+
+            if [[ "${rc}" -eq 0 ]]; then
+              if [[ "${stdout_val}" == "${ver}" ]]; then
+                return 0
+              elif [[ -z "${stdout_val}" ]]; then
+                return 1
+              else
+                echo "::error::Unexpected npm view output for ${pkg}@${ver}: '${stdout_val}'"
+                exit 1
+              fi
+            fi
+
+            if [[ "${stderr_val}" == *"E404"* || "${stderr_val}" == *"404 Not Found"* || "${stderr_val}" == *"No match found for version"* ]]; then
+              return 1
+            fi
+
+            echo "::error::npm view failed for ${pkg}@${ver} (exit ${rc}): ${stderr_val}"
+            exit 1
+          }
+
+          publish_idempotently() {
+            local pkg="$1"
+            local tgz_file="$2"
+            local tgz_path="${TARBALL_DIR}/${tgz_file}"
+
+            if [[ ! -s "${tgz_path}" ]]; then
+              echo "::error::Missing tarball for ${pkg}: ${tgz_path}"
+              exit 1
+            fi
+
+            if is_version_published "${pkg}" "${version}"; then
+              echo "Skipping ${pkg}@${version}: already published on ${REGISTRY}"
+              return 0
+            fi
+
+            echo "Publishing ${pkg}@${version} (${tgz_file}) with --provenance --access public --tag ${dist_tag}..."
+            npm publish "${tgz_path}" \
+              --provenance \
+              --access public \
+              --tag "${dist_tag}" \
+              --registry "${REGISTRY}"
+          }
+
+          mapfile -t platform_rows < <(node -e '
+            const fs = require("fs");
+            const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (!Array.isArray(manifest.platformPackages) || manifest.platformPackages.length !== 6) {
+              throw new Error("pack-manifest.json must list exactly 6 platformPackages");
+            }
+            for (const entry of manifest.platformPackages) {
+              console.log(`${entry.name}\t${entry.filename}`);
+            }
+          ' "${MANIFEST_PATH}")
+
+          # 1. Publish all 6 platform binary packages first
+          platform_names=()
+          for row in "${platform_rows[@]}"; do
+            IFS=$'\t' read -r pkg_name tgz_file <<< "${row}"
+            platform_names+=("${pkg_name}")
+            publish_idempotently "${pkg_name}" "${tgz_file}"
+          done
+
+          # 2. Poll registry availability until all 6 platform packages resolve
+          echo "Verifying all 6 platform packages are visible on ${REGISTRY}..."
+          for pkg_name in "${platform_names[@]}"; do
+            visible=0
+            for attempt in 1 2 3 4 5 6; do
+              if is_version_published "${pkg_name}" "${version}"; then
+                echo "Confirmed ${pkg_name}@${version} on ${REGISTRY} (attempt ${attempt}/6)"
+                visible=1
+                break
+              fi
+              echo "Waiting for ${pkg_name}@${version} registry replication (attempt ${attempt}/6)..."
+              sleep 5
+            done
+            if [[ "${visible}" -ne 1 ]]; then
+              echo "::error::Timed out waiting for ${pkg_name}@${version} to resolve on ${REGISTRY}"
+              exit 1
+            fi
+          done
+
+          # 3. Publish @token-trace/app strictly last
+          app_row="$(node -e '
+            const fs = require("fs");
+            const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (!manifest.appPackage || manifest.appPackage.name !== "@token-trace/app") {
+              throw new Error("pack-manifest.json missing @token-trace/app entry");
+            }
+            console.log(`${manifest.appPackage.name}\t${manifest.appPackage.filename}`);
+          ' "${MANIFEST_PATH}")"
+          IFS=$'\t' read -r app_name app_tgz <<< "${app_row}"
+          publish_idempotently "${app_name}" "${app_tgz}"
+
+          echo "Successfully completed ordered OIDC npm publication for @token-trace/*@${version} (tag=${dist_tag})"

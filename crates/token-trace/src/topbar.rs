@@ -33,6 +33,10 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
     let min_h = insets.height.max(44.0);
     let pad_left = insets.left.max(12.0);
     let pad_right = insets.right.max(12.0);
+    let (win_w, _) = ui.window_size();
+    let usable_w = (win_w - pad_left - pad_right).max(0.0);
+    let compact = usable_w < 1180.0;
+    let very_narrow = usable_w < 940.0;
 
     let mut active_tab = app.active_tab;
     let mut unit_mode = app.settings.unit_mode;
@@ -41,19 +45,32 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
     let mut do_export_json = false;
     let mut do_cycle_theme = false;
     let mut do_open_settings = false;
+    let mut do_open_update_dialog = false;
+
+    let available_update = app.available_update_release().cloned();
+    let is_updating_now = app.update_state.is_downloading_or_applying();
 
     let is_refreshing = app.is_refreshing();
     let watching = app.watch_status.watching;
     let watch_label = if is_refreshing {
-        if let Some(p) = app.indexing_progress
+        if !compact
+            && let Some(p) = app.indexing_progress
             && p.total_sources > 0
         {
             format!("索引中 {}/{}", p.processed_sources, p.total_sources)
+        } else if compact {
+            "索引中".to_string()
         } else {
             "索引中...".to_string()
         }
     } else if watching {
-        "实时监听中".to_string()
+        if compact {
+            "监听中".to_string()
+        } else {
+            "实时监听中".to_string()
+        }
+    } else if compact {
+        "离线".to_string()
     } else {
         "离线静态".to_string()
     };
@@ -67,6 +84,10 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
     );
     let theme_mode = app.settings.theme;
     let has_rows = !app.view.filtered_indices.is_empty();
+    let row_gap = if compact { 6 } else { 10 };
+    let brand_gap = if compact { 6 } else { 8 };
+    let csv_label = if compact { "CSV" } else { "导出 CSV" };
+    let json_label = if compact { "JSON" } else { "导出 JSON" };
 
     ui.row()
         .w_fill()
@@ -74,19 +95,19 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
         .pl(pad_left)
         .pr(pad_right)
         .py(6)
-        .gap(10)
+        .gap(row_gap)
         .bg(palette.sidebar_bg)
         .border(1, palette.border_subtle)
         .items_center()
         .drag_window()
         .children(|ui| {
             // Brand Identity
-            ui.row().gap(8).items_center().children(|ui| {
+            ui.row().gap(brand_gap).items_center().children(|ui| {
                 ui.image(brand_icon_bitmap())
                     .size(24, 24)
                     .alt("Token Trace");
                 ui.text("Token Trace")
-                    .text_size(14.5)
+                    .text_size(if compact { 13.5 } else { 14.5 })
                     .font_bold()
                     .text_color(palette.text_primary);
                 ui.badge(concat!("v", env!("CARGO_PKG_VERSION")))
@@ -103,38 +124,62 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
             // Draggable spacer
             ui.spacer();
 
-            // Live Watcher Status Pill
-            let pill_color = if is_refreshing {
-                palette.warning
-            } else if watching {
-                palette.success
-            } else {
-                palette.text_muted
-            };
-            let (_, status_resp) = ui
-                .row()
-                .px(9)
-                .py(4)
-                .gap(6)
-                .bg(pill_color.alpha(0.12))
-                .border(1, pill_color.alpha(0.32))
-                .rounded_full()
-                .items_center()
-                .children_with_response(|ui| {
-                    ui.canvas(7, 7).pointer_events_none().paint(|p| {
-                        let (w, h) = p.size();
-                        if w <= 1.0 || h <= 1.0 {
-                            return;
-                        }
-                        p.rounded(Rect::new(0.0, 0.0, w, h), 3.5, pill_color);
+            // Non-intrusive integrated titlebar update notification capsule
+            if let Some(ref rel) = available_update {
+                let badge_label = if is_updating_now {
+                    format!("更新中 v{}", rel.version)
+                } else {
+                    format!("有新版本 v{}", rel.version)
+                };
+                if ui
+                    .button(badge_label)
+                    .primary()
+                    .small()
+                    .icon(IconName::Download)
+                    .tooltip(format!(
+                        "发现新版本 v{}（点击查看详情并手动确认下载更新）",
+                        rel.version
+                    ))
+                    .clicked()
+                {
+                    do_open_update_dialog = true;
+                }
+            }
+
+            // Live Watcher Status Pill (omitted only when OS caption insets leave < 940px alongside update capsule)
+            if !(very_narrow && available_update.is_some()) {
+                let pill_color = if is_refreshing {
+                    palette.warning
+                } else if watching {
+                    palette.success
+                } else {
+                    palette.text_muted
+                };
+                let (_, status_resp) = ui
+                    .row()
+                    .px(if compact { 7 } else { 9 })
+                    .py(4)
+                    .gap(if compact { 5 } else { 6 })
+                    .bg(pill_color.alpha(0.12))
+                    .border(1, pill_color.alpha(0.32))
+                    .rounded_full()
+                    .items_center()
+                    .children_with_response(|ui| {
+                        ui.canvas(7, 7).pointer_events_none().paint(|p| {
+                            let (w, h) = p.size();
+                            if w <= 1.0 || h <= 1.0 {
+                                return;
+                            }
+                            p.rounded(Rect::new(0.0, 0.0, w, h), 3.5, pill_color);
+                        });
+                        ui.text(&watch_label)
+                            .text_size(11.5)
+                            .font_medium()
+                            .text_color(pill_color)
+                            .tabular_nums(true);
                     });
-                    ui.text(&watch_label)
-                        .text_size(11.5)
-                        .font_medium()
-                        .text_color(pill_color)
-                        .tabular_nums(true);
-                });
-            ui.tooltip(&status_resp, watch_tooltip);
+                ui.tooltip(&status_resp, watch_tooltip);
+            }
 
             // Manual Refresh button
             if ui
@@ -150,7 +195,7 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
 
             // Export CSV & JSON buttons
             if ui
-                .button("导出 CSV")
+                .button(csv_label)
                 .outline()
                 .small()
                 .icon(IconName::Download)
@@ -161,7 +206,7 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
                 do_export_csv = true;
             }
             if ui
-                .button("导出 JSON")
+                .button(json_label)
                 .outline()
                 .small()
                 .icon(IconName::FileJson)
@@ -255,6 +300,9 @@ pub fn render_title_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Toke
     }
     if do_open_settings {
         ui.open_dialog("settings");
+    }
+    if do_open_update_dialog {
+        ui.open_dialog("auto-update");
     }
 }
 
