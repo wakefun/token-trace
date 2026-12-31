@@ -1,0 +1,19 @@
+# Tasks
+
+## 1. Platform-Conditional `mimalloc` Workspace & Binary Dependency (`Cargo.toml`, `Cargo.lock`, `crates/token-trace/Cargo.toml`)
+
+- [x] 1.1 Declare `mimalloc = { version = "0.1", default-features = false }` in `[workspace.dependencies]` in root `Cargo.toml` (leaving `[workspace.package].version = "0.5.0"` and `[profile.release]` unchanged), add `[target.'cfg(unix)'.dependencies]` with `mimalloc.workspace = true` to `crates/token-trace/Cargo.toml` (keeping `token-trace-core`, `token-trace-providers`, `token-trace-engine`, and `[target.'cfg(windows)'.dependencies]` untouched), refresh `Cargo.lock`, and verify via `cargo tree --locked -e normal -p token-trace --target <triple>` that `mimalloc` / `libmimalloc-sys` resolves on all four Unix targets (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) and is completely absent on both Windows targets (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`).
+
+## 2. Unix Global Allocator Registration & Cross-Thread Producer-Consumer Unit Tests (`crates/token-trace/src/main.rs`)
+
+- [x] 2.1 Register `#[cfg(unix)] #[global_allocator] static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;` at the top of `crates/token-trace/src/main.rs`, add in-binary unit tests (`#[cfg(test)] mod tests`) covering `#[cfg(unix)]` direct `std::alloc::GlobalAlloc` aligned allocation, byte-pattern integrity, and deallocation on `&GLOBAL` across small (`32 B`, align `8`), cache-line (`256 B`, align `64`), page (`16 KiB`, align `4096`), and large (`512 KiB`, align `64`) layouts plus multi-threaded producer-consumer cross-thread allocation and drop waves (`Arc<str>`, `Vec<u8>`, `Box<[u64; 128]>`) over `std::sync::mpsc::channel`, and verify all binary unit tests pass via `cargo test --locked -p token-trace --bin token-trace`.
+
+## 3. Locked Release Build, Cross-Suite Regression & Non-Destructive Live GUI `footprint` Verification
+
+- [x] 3.1 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, `node --test`, and `node scripts/verify-npm-packages.mjs --manifests-only`, and build the release binary with `MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --locked --bin token-trace`, verifying zero compiler warnings, preserved `0.5.0` version parity across `Cargo.toml` and all seven `npm/*/package.json` manifests, `mimalloc` static linkage (`_mi_malloc` / `_mi_free` in `target/release/deps/liblibmimalloc_sys-*.rlib` and `MIMALLOC_VERBOSE=1 ./target/release/token-trace --version` stderr initialization confirmation), and clean status-`0` JSON execution with empty stderr on `./target/release/token-trace --verify-local --json`.
+- [x] 3.2 Run a non-destructive live Release GUI memory benchmark against the local ~1,112-source / ~14.5k-request corpus by launching `./target/release/token-trace` directly as a background child process (strictly without `--install` and without modifying `/Applications/Token Trace.app`), waiting ~6–8 seconds for warm cache hydration and `1540×920` Retina Metal window stabilization, collecting `footprint <pid>`, `vmmap -summary <pid>`, and `ps -o rss= -p <pid>` to confirm `mimalloc` `VM_ALLOCATE` segments replace `libmalloc` `MallocHelperZone` / `MALLOC_LARGE_REUSABLE` heap regions and record a quantitative comparison against the `PID 6146` baseline (`237 MB` Dirty + `96 MB` Reclaimable + `26 MB` Clean = `359 MB` total; `64.0 MB` / `58%` `MallocHelperZone` fragmentation), and cleanly terminating the spawned child process (`SIGTERM`) immediately after sampling.
+
+## Workflow follow-up
+
+- Run OpenSpec pre-archive audit and archive `adopt-unix-mimalloc-allocator` into `openspec/specs/` once all implementation, regression, and live `footprint` benchmark tasks pass.
+- Proceed to Change 3 (`release-v0-6-0`) only after Change 2 is verified and archived.

@@ -1,4 +1,5 @@
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -64,7 +65,7 @@ pub fn parse_transcript_fallback(source: &DiscoveredSource, db_exists: bool) -> 
             extract_fallback_request(&val, &conv_id, source, fallback_idx, file_mtime_ms, now_ms)
         {
             fallback_idx += 1;
-            out.requests.push(req);
+            out.requests.push(Arc::new(req));
         }
 
         ControlFlow::Continue(())
@@ -205,57 +206,61 @@ fn extract_fallback_request(
         .or_else(|| is_valid_timestamp_ms(file_mtime_ms, now_ms).then_some(file_mtime_ms))
         .unwrap_or(0);
 
-    let request_id = val
+    let request_id: Option<Arc<str>> = val
         .get("requestId")
         .or_else(|| val.get("request_id"))
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let response_id = val
+        .map(Arc::from);
+    let response_id: Option<Box<str>> = val
         .get("responseId")
         .or_else(|| val.get("response_id"))
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .map(Box::from);
 
-    let event_id = request_id
-        .clone()
-        .or_else(|| response_id.clone())
-        .unwrap_or_else(|| format!("{conv_id}:jsonl:{gen_index}"));
+    let event_id: Arc<str> = if let Some(ref rid) = request_id {
+        Arc::clone(rid)
+    } else if let Some(ref resp) = response_id {
+        Arc::from(resp.as_ref())
+    } else {
+        Arc::from(format!("{conv_id}:jsonl:{gen_index}"))
+    };
 
     let ttft_ms = get_u64(val, &["ttftMs", "ttft_ms"]);
     let streaming_ms = get_u64(val, &["streamingMs", "streaming_ms"]);
     let total_duration_ms = get_u64(val, &["durationMs", "duration_ms"]);
 
-    let error = val
+    let error: Option<Box<str>> = val
         .get("error")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+        .map(Box::from);
     let status = if error.is_some() {
         RequestStatus::Error
     } else {
         RequestStatus::Success
     };
 
+    let conv_id_arc: Arc<str> = Arc::from(conv_id);
     Some(RawRequestRecord {
         event_id,
         harness: HarnessId::GoogleAntigravity,
         sub_source: source.sub_source,
-        conversation_id: conv_id.to_string(),
-        execution_id: Some("transcript-fallback".to_string()),
+        conversation_id: Arc::clone(&conv_id_arc),
+        execution_id: Some(Arc::from("transcript-fallback")),
         provider_request_id: request_id,
         provider_response_id: response_id,
         gen_index,
         timestamp_ms,
         scope: RequestScope::Primary,
         subagent_type: None,
-        cascade_id: Some(conv_id.to_string()),
+        cascade_id: Some(conv_id_arc),
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model,
+        requested_model: Arc::from(requested_model),
         model_enum: None,
-        response_model,
+        response_model: response_model.map(Arc::from),
         response_model_full: None,
         api_provider: None,
         service_tier: None,
@@ -271,7 +276,7 @@ fn extract_fallback_request(
         error,
         retry_errors: Vec::new(),
         step_indices: Vec::new(),
-        source_path: source.canonical_path.clone(),
+        source_path: Arc::from(source.canonical_path.as_str()),
         from_fallback: true,
     })
 }

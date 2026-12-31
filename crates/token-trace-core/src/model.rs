@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
@@ -172,7 +174,7 @@ impl TimingMetrics {
 /// Context window category usage node.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ContextCategoryUsage {
-    pub label: String,
+    pub label: Arc<str>,
     pub tokens: u64,
     pub children: Vec<ContextCategoryUsage>,
 }
@@ -198,57 +200,57 @@ impl ContextWindowUsage {
 /// Canonical session/conversation provenance metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SessionMetadata {
-    pub conversation_id: String,
+    pub conversation_id: Arc<str>,
     pub harness: Option<HarnessId>,
     pub sub_source: Option<SubSource>,
-    pub title: Option<String>,
-    pub workspace_path: Option<String>,
-    pub git_root: Option<String>,
-    pub repo_name: Option<String>,
-    pub project_label: Option<String>,
-    pub git_branch: Option<String>,
-    pub parent_conversation_id: Option<String>,
-    pub root_conversation_id: Option<String>,
-    pub fork_source_conversation_id: Option<String>,
-    pub subagent_type: Option<String>,
+    pub title: Option<Arc<str>>,
+    pub workspace_path: Option<Arc<str>>,
+    pub git_root: Option<Arc<str>>,
+    pub repo_name: Option<Arc<str>>,
+    pub project_label: Option<Arc<str>>,
+    pub git_branch: Option<Arc<str>>,
+    pub parent_conversation_id: Option<Arc<str>>,
+    pub root_conversation_id: Option<Arc<str>>,
+    pub fork_source_conversation_id: Option<Arc<str>>,
+    pub subagent_type: Option<Arc<str>>,
     pub created_at_ms: Option<i64>,
     pub updated_at_ms: Option<i64>,
-    pub source_path: String,
+    pub source_path: Arc<str>,
 }
 
 /// Raw canonical request emitted by a `HarnessProvider` and persisted in the incremental disk cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawRequestRecord {
-    pub event_id: String,
+    pub event_id: Arc<str>,
     pub harness: HarnessId,
     pub sub_source: SubSource,
-    pub conversation_id: String,
-    pub execution_id: Option<String>,
-    pub provider_request_id: Option<String>,
-    pub provider_response_id: Option<String>,
+    pub conversation_id: Arc<str>,
+    pub execution_id: Option<Arc<str>>,
+    pub provider_request_id: Option<Arc<str>>,
+    pub provider_response_id: Option<Box<str>>,
     pub gen_index: u32,
     pub timestamp_ms: i64,
     pub scope: RequestScope,
-    pub subagent_type: Option<String>,
-    pub cascade_id: Option<String>,
-    pub parent_cascade_id: Option<String>,
-    pub root_cascade_id: Option<String>,
-    pub fork_source_cascade_id: Option<String>,
-    pub requested_model: String,
+    pub subagent_type: Option<Arc<str>>,
+    pub cascade_id: Option<Arc<str>>,
+    pub parent_cascade_id: Option<Arc<str>>,
+    pub root_cascade_id: Option<Arc<str>>,
+    pub fork_source_cascade_id: Option<Arc<str>>,
+    pub requested_model: Arc<str>,
     pub model_enum: Option<u32>,
-    pub response_model: Option<String>,
-    pub response_model_full: Option<String>,
-    pub api_provider: Option<String>,
-    pub service_tier: Option<String>,
+    pub response_model: Option<Arc<str>>,
+    pub response_model_full: Option<Arc<str>>,
+    pub api_provider: Option<Arc<str>>,
+    pub service_tier: Option<Arc<str>>,
     pub tokens: NormalizedTokenUsage,
     pub timing: TimingMetrics,
     pub context_window: Option<ContextWindowUsage>,
     pub status: RequestStatus,
     pub retries: u32,
-    pub error: Option<String>,
-    pub retry_errors: Vec<String>,
+    pub error: Option<Box<str>>,
+    pub retry_errors: Vec<Box<str>>,
     pub step_indices: Vec<u32>,
-    pub source_path: String,
+    pub source_path: Arc<str>,
     pub from_fallback: bool,
 }
 
@@ -328,21 +330,21 @@ impl RoutingStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestRecord {
     pub id: u32,
-    pub raw: RawRequestRecord,
-    pub session_title: String,
-    pub workspace_path: Option<String>,
-    pub project_label: String,
-    pub git_branch: Option<String>,
-    pub model_family: String,
-    pub model_effort: Option<String>,
+    pub raw: Arc<RawRequestRecord>,
+    pub session_title: Arc<str>,
+    pub workspace_path: Option<Arc<str>>,
+    pub project_label: Arc<str>,
+    pub git_branch: Option<Arc<str>>,
+    pub model_family: Arc<str>,
+    pub model_effort: Option<Arc<str>>,
     pub local_date: NaiveDate,
     pub local_hour: u8,
     pub cache_hit_rate: Option<f64>,
-    pub cache_anomaly: Option<CacheAnomaly>,
+    pub cache_anomaly: Option<Box<CacheAnomaly>>,
     pub speed: RequestSpeedMetrics,
     pub routing_status: RoutingStatus,
     pub model_switched: bool,
-    pub previous_model: Option<String>,
+    pub previous_model: Option<Arc<str>>,
     pub estimated_cost_usd: Option<f64>,
     pub estimated_cache_savings_usd: Option<f64>,
 }
@@ -403,5 +405,133 @@ mod tests {
         assert_eq!(u2.output_tokens, 900);
         assert_eq!(u2.visible_output_tokens, 300);
         assert_eq!(u2.total_tokens(), 1000);
+    }
+
+    #[test]
+    fn request_record_footprint_is_compact_at_or_below_256_bytes() {
+        let req_size = std::mem::size_of::<RequestRecord>();
+        let raw_size = std::mem::size_of::<RawRequestRecord>();
+        assert!(
+            req_size <= 256,
+            "RequestRecord size {req_size} exceeds 256-byte budget (RawRequestRecord = {raw_size} B)"
+        );
+        assert!(
+            raw_size < 600,
+            "RawRequestRecord size {raw_size} should be compacted below 600 bytes"
+        );
+    }
+
+    #[test]
+    fn compact_raw_request_and_session_round_trip_serde_from_legacy_string_schema() {
+        #[derive(Serialize)]
+        struct LegacyContextCategoryUsage {
+            label: String,
+            tokens: u64,
+            children: Vec<LegacyContextCategoryUsage>,
+        }
+        #[derive(Serialize)]
+        struct LegacyContextWindowUsage {
+            used_tokens: u64,
+            max_tokens: u64,
+            categories: Vec<LegacyContextCategoryUsage>,
+        }
+        #[derive(Serialize)]
+        struct LegacyRawRequestRecord {
+            event_id: String,
+            harness: HarnessId,
+            sub_source: SubSource,
+            conversation_id: String,
+            execution_id: Option<String>,
+            provider_request_id: Option<String>,
+            provider_response_id: Option<String>,
+            gen_index: u32,
+            timestamp_ms: i64,
+            scope: RequestScope,
+            subagent_type: Option<String>,
+            cascade_id: Option<String>,
+            parent_cascade_id: Option<String>,
+            root_cascade_id: Option<String>,
+            fork_source_cascade_id: Option<String>,
+            requested_model: String,
+            model_enum: Option<u32>,
+            response_model: Option<String>,
+            response_model_full: Option<String>,
+            api_provider: Option<String>,
+            service_tier: Option<String>,
+            tokens: NormalizedTokenUsage,
+            timing: TimingMetrics,
+            context_window: Option<LegacyContextWindowUsage>,
+            status: RequestStatus,
+            retries: u32,
+            error: Option<String>,
+            retry_errors: Vec<String>,
+            step_indices: Vec<u32>,
+            source_path: String,
+            from_fallback: bool,
+        }
+
+        let legacy = LegacyRawRequestRecord {
+            event_id: "ev-legacy-1".to_string(),
+            harness: HarnessId::GoogleAntigravity,
+            sub_source: SubSource::Desktop,
+            conversation_id: "conv-legacy".to_string(),
+            execution_id: Some("exec-legacy".to_string()),
+            provider_request_id: Some("ev-legacy-1".to_string()),
+            provider_response_id: Some("resp-legacy-1".to_string()),
+            gen_index: 2,
+            timestamp_ms: 1_760_000_000_000,
+            scope: RequestScope::Primary,
+            subagent_type: None,
+            cascade_id: Some("conv-legacy".to_string()),
+            parent_cascade_id: None,
+            root_cascade_id: None,
+            fork_source_cascade_id: None,
+            requested_model: "Gemini Neon (XHigh)".to_string(),
+            model_enum: Some(1535),
+            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model_full: Some("models/gemini-4-neon-control".to_string()),
+            api_provider: Some("google".to_string()),
+            service_tier: Some("priority".to_string()),
+            tokens: NormalizedTokenUsage::from_raw(500, 1500, 0, 300, 100, 200, true),
+            timing: TimingMetrics {
+                ttft_ms: Some(400),
+                streaming_ms: Some(1200),
+                total_duration_ms: Some(1600),
+            },
+            context_window: Some(LegacyContextWindowUsage {
+                used_tokens: 2000,
+                max_tokens: 1_000_000,
+                categories: vec![LegacyContextCategoryUsage {
+                    label: "System Prompt".to_string(),
+                    tokens: 2000,
+                    children: vec![],
+                }],
+            }),
+            status: RequestStatus::Success,
+            retries: 1,
+            error: Some("transient".to_string()),
+            retry_errors: vec!["429".to_string()],
+            step_indices: vec![1, 2],
+            source_path: "conv-legacy.db".to_string(),
+            from_fallback: false,
+        };
+
+        let encoded = serde_json::to_string(&legacy).expect("serialize legacy");
+        let decoded: Arc<RawRequestRecord> =
+            serde_json::from_str(&encoded).expect("deserialize into Arc<RawRequestRecord>");
+        assert_eq!(decoded.event_id.as_ref(), "ev-legacy-1");
+        assert_eq!(
+            decoded.provider_response_id.as_deref(),
+            Some("resp-legacy-1")
+        );
+        assert_eq!(decoded.error.as_deref(), Some("transient"));
+        assert_eq!(decoded.retry_errors.len(), 1);
+        assert_eq!(decoded.retry_errors[0].as_ref(), "429");
+        assert_eq!(
+            decoded.context_window.as_ref().unwrap().categories[0]
+                .label
+                .as_ref(),
+            "System Prompt"
+        );
     }
 }

@@ -62,7 +62,7 @@ pub struct ParentLinkRecord {
 /// Cacheable per-file parse output emitted by `HarnessProvider::parse_source`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceParseOutput {
-    pub requests: Vec<RawRequestRecord>,
+    pub requests: Vec<Arc<RawRequestRecord>>,
     pub sessions: Vec<SessionMetadata>,
     pub parent_links: Vec<ParentLinkRecord>,
     /// Extracted `/btw` side-question titles indexed by child conversation ID (or parent-extracted map).
@@ -78,8 +78,8 @@ pub struct SourceParseOutput {
 /// Result after merging all cached/parsed `SourceParseOutput` entries for a provider.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderFinalizeResult {
-    pub requests: Vec<RawRequestRecord>,
-    pub sessions: HashMap<String, SessionMetadata>,
+    pub requests: Vec<Arc<RawRequestRecord>>,
+    pub sessions: HashMap<Arc<str>, SessionMetadata>,
     pub diagnostics: Vec<String>,
 }
 

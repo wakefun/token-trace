@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::{Local, TimeZone};
 use cpui::{IconName, Shortcut, Side, Sizing, Tone, Ui};
 use token_trace_core::{
@@ -19,9 +21,15 @@ pub fn render_request_detail_sheet(
     app: &mut TokenTraceApp,
     palette: &TokenPalette,
 ) {
+    let sheet_active = ui.is_dialog_open("request-detail") || app.detail_sheet_requested;
     let total_rows = app.view.filtered_indices.len();
-    let selected_row = app.selected_row;
-    let selected_req: Option<RequestRecord> = app.selected_request().cloned();
+    let selected_row = if sheet_active { app.selected_row } else { None };
+    let selected_req_id = if sheet_active {
+        selected_row.and_then(|r| app.view.filtered_indices.get(r).copied())
+    } else {
+        None
+    };
+    let snapshot = sheet_active.then(|| Arc::clone(&app.snapshot));
 
     let mut step_delta: isize = 0;
     let mut filter_parent = false;
@@ -34,7 +42,10 @@ pub fn render_request_detail_sheet(
         .side(Side::Right)
         .size(520)
         .children(|ui| {
-            let Some(ref req) = selected_req else {
+            let selected_req = snapshot
+                .as_deref()
+                .and_then(|s| selected_req_id.and_then(|id| s.request_by_id(id)));
+            let Some(req) = selected_req else {
                 ui.empty("未选择请求记录").icon(IconName::Info).description(
                     "点击请求列表中的任意行以查看完整 Token、上下文窗口、耗时与归属诊断。",
                 );
@@ -44,7 +55,6 @@ pub fn render_request_detail_sheet(
             let row_pos = selected_row.map(|i| i + 1).unwrap_or(0);
             let can_prev = selected_row.is_some_and(|i| i > 0);
             let can_next = selected_row.is_some_and(|i| i + 1 < total_rows);
-            let json_payload = export_requests_json(&[req]).unwrap_or_default();
 
             // Bracket keyboard stepping while Detail Inspector is open and no higher modal is active
             let higher_modal_open = ui.is_dialog_open(COMMAND_PALETTE_DIALOG_ID)
@@ -113,6 +123,7 @@ pub fn render_request_detail_sheet(
                                 .tooltip("复制完整请求 JSON 到剪贴板")
                                 .clicked()
                             {
+                                let json_payload = export_requests_json(&[req]).unwrap_or_default();
                                 ui.copy_text(&json_payload);
                                 ui.toast("已复制请求 JSON").success();
                             }
@@ -182,16 +193,19 @@ pub fn render_request_detail_sheet(
     if step_delta != 0 {
         app.step_selection(step_delta);
     }
-    if let Some(ref req) = selected_req {
+    if let Some(req) = snapshot
+        .as_deref()
+        .and_then(|s| selected_req_id.and_then(|id| s.request_by_id(id)))
+    {
         if filter_parent {
             app.filter_parent_session_of(req);
             ui.close_dialog("request-detail");
             app.detail_sheet_requested = false;
         } else if filter_this_session {
-            app.filter.conversation_id = Some(req.raw.conversation_id.clone());
+            app.filter.conversation_id = Some(req.raw.conversation_id.to_string());
             app.rebuild_view_slice();
         } else if filter_this_model {
-            app.filter.model = Some(req.raw.requested_model.clone());
+            app.filter.model = Some(req.raw.requested_model.to_string());
             app.rebuild_view_slice();
         }
     }
@@ -263,7 +277,7 @@ fn render_summary_card(
                 .items_center()
                 .gap(8)
                 .children(|ui| {
-                    ui.text(&req.raw.requested_model)
+                    ui.text(req.raw.requested_model.as_ref())
                         .text_size(15.0)
                         .font_semibold()
                         .text_color(palette.text_primary)
@@ -534,7 +548,7 @@ fn render_context_category(
         .justify_between()
         .items_center()
         .children(|ui| {
-            ui.text(&cat.label)
+            ui.text(cat.label.as_ref())
                 .text_size(11.5)
                 .text_color(if depth == 0 {
                     palette.text_secondary
@@ -775,7 +789,7 @@ fn render_diagnostics_card(ui: &mut Ui<'_>, req: &RequestRecord, palette: &Token
                             .text_size(11.5)
                             .font_semibold()
                             .text_color(palette.danger);
-                        ui.text(err)
+                        ui.text(err.as_ref())
                             .text_size(11.5)
                             .mono()
                             .text_color(palette.text_primary)

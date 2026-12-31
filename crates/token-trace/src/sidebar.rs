@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use cpui::{IconName, Rect, Side, Tone, Ui};
 use token_trace_core::{
     HarnessCategory, HarnessDescriptor, HarnessId, ImplementationStatus, SubSource,
@@ -18,14 +20,14 @@ pub const SIDEBAR_COLLAPSED_W: f32 = 56.0;
 /// and `支持列表 (1 / 25)` accessible with descriptive Chinese tooltips.
 pub fn render_sidebar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &TokenPalette) {
     let unit = app.settings.unit_mode;
-    let total_reqs = app.snapshot.requests.len();
-    let total_tokens: u64 = app
-        .snapshot
+    let snapshot = Arc::clone(&app.snapshot);
+    let total_reqs = snapshot.requests.len();
+    let total_tokens: u64 = snapshot
         .harness_summaries
         .iter()
         .map(|h| h.total_tokens)
         .sum();
-    let summaries = app.snapshot.harness_summaries.clone();
+    let summaries = &snapshot.harness_summaries;
 
     let collapsed = app.settings.sidebar_collapsed;
     let t = ui.animate("sidebar-collapse", if collapsed { 0.0 } else { 1.0 });
@@ -109,7 +111,7 @@ pub fn render_sidebar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &TokenP
                             .muted();
                     });
             } else {
-                for summary in &summaries {
+                for summary in summaries {
                     if !summary.detected {
                         continue;
                     }
@@ -231,7 +233,7 @@ pub fn render_sidebar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &TokenP
 
             ui.separator();
 
-            for summary in &summaries {
+            for summary in summaries {
                 if !summary.detected {
                     continue;
                 }
@@ -473,14 +475,6 @@ pub fn render_harness_catalog_sheet(
     app: &mut TokenTraceApp,
     palette: &TokenPalette,
 ) {
-    let detected_set: std::collections::HashSet<HarnessId> = app
-        .snapshot
-        .harness_summaries
-        .iter()
-        .filter(|h| h.detected)
-        .map(|h| h.harness)
-        .collect();
-
     let mut close_requested = false;
     let mut clear_query = false;
     let mut select_harness: Option<HarnessId> = None;
@@ -493,6 +487,13 @@ pub fn render_harness_catalog_sheet(
         .side(Side::Right)
         .size(560)
         .children(|ui| {
+            let detected_set: std::collections::HashSet<HarnessId> = app
+                .snapshot
+                .harness_summaries
+                .iter()
+                .filter(|h| h.detected)
+                .map(|h| h.harness)
+                .collect();
             // Orbital summary banner + active Google Antigravity spotlight
             ui.telemetry_surface(palette)
                 .prism_bar()

@@ -6,15 +6,15 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use token_trace_core::{
-    AnalyticsSnapshot, HarnessId, RawRequestRecord, ScanStats, SessionMetadata, SubSource,
-    build_snapshot,
+    AnalyticsSnapshot, HarnessId, RawRequestRecord, ScanStats, SessionMetadata, StringPool,
+    SubSource, build_snapshot,
 };
 use token_trace_providers::{
     DiscoveredRoot, DiscoveredSource, ProviderRegistry, SourceParseOutput, StagingBudget,
     canonical_path_clean, default_provider_registry, sweep_stale_staging_dirs,
 };
 
-use crate::cache::{CachedSourceEntry, DiskIndexCache};
+use crate::cache::{CachedSourceEntry, DiskIndexCache, compact_cached_entry_in_place};
 use crate::settings::default_app_data_dir;
 
 /// Incremental indexing progress phase reported to the UI.
@@ -58,15 +58,20 @@ impl Default for ScanConfig {
 }
 
 /// Incremental parallel scan coordinator managing disk-cache hydration, `rayon` dirty-file parsing,
-/// deduplication, and `Arc<AnalyticsSnapshot>` construction.
+/// deduplication, shared string-pool reclamation, and `Arc<AnalyticsSnapshot>` construction.
 pub struct ScanCoordinator {
     registry: Arc<ProviderRegistry>,
+    string_pool: StringPool,
     cache: DiskIndexCache,
     config: ScanConfig,
     last_roots: Vec<DiscoveredRoot>,
     last_sources: Vec<DiscoveredSource>,
     has_published_snapshot: bool,
     swept_staging: bool,
+    cache_dirty: bool,
+    first_cache_dirty_at: Option<Instant>,
+    last_cache_dirty_at: Option<Instant>,
+    last_cache_flush_at: Option<Instant>,
 }
 
 impl ScanCoordinator {
@@ -75,21 +80,64 @@ impl ScanCoordinator {
     }
 
     pub fn with_registry(registry: Arc<ProviderRegistry>, config: ScanConfig) -> Self {
+        let mut string_pool = StringPool::new();
         let cache_path = DiskIndexCache::index_file_path(&config.cache_dir);
-        let cache = DiskIndexCache::load(&cache_path);
+        let cache = DiskIndexCache::load_with_pool(&cache_path, &mut string_pool);
         Self {
             registry,
+            string_pool,
             cache,
             config,
             last_roots: Vec::new(),
             last_sources: Vec::new(),
             has_published_snapshot: false,
             swept_staging: false,
+            cache_dirty: false,
+            first_cache_dirty_at: None,
+            last_cache_dirty_at: None,
+            last_cache_flush_at: None,
         }
     }
 
     pub fn config(&self) -> &ScanConfig {
         &self.config
+    }
+
+    pub fn string_pool_len(&self) -> usize {
+        self.string_pool.len()
+    }
+
+    pub fn has_dirty_cache(&self) -> bool {
+        self.cache_dirty
+    }
+
+    pub fn first_cache_dirty_at(&self) -> Option<Instant> {
+        self.first_cache_dirty_at
+    }
+
+    pub fn last_cache_dirty_at(&self) -> Option<Instant> {
+        self.last_cache_dirty_at
+    }
+
+    pub fn last_cache_flush_at(&self) -> Option<Instant> {
+        self.last_cache_flush_at
+    }
+
+    /// Synchronously persists deferred in-memory dirty cache updates to `index-v1.bin` and
+    /// reclaims any unreferenced strings from [`StringPool`].
+    pub fn flush_cache_if_dirty(&mut self) -> std::io::Result<bool> {
+        if !self.cache_dirty {
+            return Ok(false);
+        }
+        let cache_path = DiskIndexCache::index_file_path(&self.config.cache_dir);
+        self.cache.save_atomic(&cache_path)?;
+        self.cache.loaded_from_disk = true;
+        self.cache_dirty = false;
+        self.first_cache_dirty_at = None;
+        self.last_cache_dirty_at = None;
+        self.last_cache_flush_at = Some(Instant::now());
+        self.string_pool.prune_unreferenced();
+        Ok(true)
     }
 
     pub fn update_custom_paths(&mut self, custom_paths: Vec<PathBuf>) {
@@ -98,8 +146,13 @@ impl ScanCoordinator {
 
     pub fn reset_cache(&mut self) -> std::io::Result<()> {
         self.has_published_snapshot = false;
+        self.cache_dirty = false;
+        self.first_cache_dirty_at = None;
+        self.last_cache_dirty_at = None;
         let cache_path = DiskIndexCache::index_file_path(&self.config.cache_dir);
-        self.cache.reset(&cache_path)
+        let res = self.cache.reset(&cache_path);
+        self.string_pool.prune_unreferenced();
+        res
     }
 
     pub fn last_roots(&self) -> &[DiscoveredRoot] {
@@ -111,18 +164,20 @@ impl ScanCoordinator {
     }
 
     /// Executes an incremental scan: unchanged files reuse cached `SourceParseOutput` entries
-    /// without opening SQLite DBs; new/modified files are parsed in parallel via `rayon`.
+    /// without opening SQLite DBs; new/modified files are parsed in parallel via `rayon` and
+    /// persisted synchronously to disk.
     pub fn run_incremental_scan<F>(&mut self, on_progress: F) -> Arc<AnalyticsSnapshot>
     where
         F: Fn(EngineProgress) + Send + Sync,
     {
-        self.scan_internal(false, on_progress)
+        self.scan_internal(false, true, on_progress)
             .expect("unconditional incremental scan always produces a snapshot")
     }
 
     /// Executes a change-aware incremental scan that short-circuits and returns `None` when an
     /// initial snapshot has already been published, discovered roots are unchanged, no sources
-    /// have dirty fingerprints, and no stale cache entries need pruning.
+    /// have dirty fingerprints, and no stale cache entries need pruning. Dirty cache updates
+    /// are persisted synchronously to disk by default.
     pub fn run_incremental_scan_if_changed<F>(
         &mut self,
         on_progress: F,
@@ -130,12 +185,27 @@ impl ScanCoordinator {
     where
         F: Fn(EngineProgress) + Send + Sync,
     {
-        self.scan_internal(true, on_progress)
+        self.scan_internal(true, true, on_progress)
+    }
+
+    /// Executes a change-aware incremental scan with explicit control over whether dirty disk-cache
+    /// mutations persist synchronously (`true`) or defer until [`ScanCoordinator::flush_cache_if_dirty`]
+    /// (`false`, used for post-startup automatic background live-watch write throttling).
+    pub fn run_incremental_scan_if_changed_with_persist<F>(
+        &mut self,
+        persist_immediately: bool,
+        on_progress: F,
+    ) -> Option<Arc<AnalyticsSnapshot>>
+    where
+        F: Fn(EngineProgress) + Send + Sync,
+    {
+        self.scan_internal(true, persist_immediately, on_progress)
     }
 
     fn scan_internal<F>(
         &mut self,
         short_circuit_if_unchanged: bool,
+        persist_immediately: bool,
         on_progress: F,
     ) -> Option<Arc<AnalyticsSnapshot>>
     where
@@ -189,15 +259,15 @@ impl ScanCoordinator {
 
         let total_sources = all_sources.len();
         let mut dirty_sources: Vec<&DiscoveredSource> = Vec::new();
-        let mut active_keys: HashSet<String> = HashSet::with_capacity(total_sources);
+        let mut active_keys: HashSet<&str> = HashSet::with_capacity(total_sources);
         let mut cached_sources = 0usize;
 
         for src in &all_sources {
-            active_keys.insert(src.canonical_path.clone());
+            active_keys.insert(src.canonical_path.as_str());
             let hit = self
                 .cache
                 .entries
-                .get(&src.canonical_path)
+                .get(src.canonical_path.as_str())
                 .is_some_and(|e| e.harness == src.harness && e.fingerprint == src.fingerprint);
             if hit {
                 cached_sources += 1;
@@ -206,13 +276,21 @@ impl ScanCoordinator {
             }
         }
 
-        let no_stale_keys = self.cache.entries.keys().all(|k| active_keys.contains(k));
+        let no_stale_keys = self
+            .cache
+            .entries
+            .keys()
+            .all(|k| active_keys.contains(k.as_ref()));
         if short_circuit_if_unchanged
             && self.has_published_snapshot
             && roots_unchanged
             && dirty_sources.is_empty()
             && no_stale_keys
         {
+            if persist_immediately && self.cache_dirty {
+                let _ = self.flush_cache_if_dirty();
+            }
+            drop(active_keys);
             self.last_sources = all_sources;
             on_progress(EngineProgress {
                 phase: IndexPhase::Ready,
@@ -282,14 +360,22 @@ impl ScanCoordinator {
                 .collect()
         };
 
-        // Prune removed files and insert updated entries into cache
+        // Prune removed files and insert updated entries into cache (interning into `string_pool`)
         let pre_len = self.cache.entries.len();
-        self.cache.entries.retain(|k, _| active_keys.contains(k));
+        self.cache
+            .entries
+            .retain(|k, _| active_keys.contains(k.as_ref()));
         let pruned = self.cache.entries.len() != pre_len;
+        drop(active_keys);
 
         let mut cache_mutated = pruned || !parsed_entries.is_empty();
-        for (key, entry) in parsed_entries {
+        for (raw_key, mut entry) in parsed_entries {
+            let key = self.string_pool.intern(&raw_key);
+            compact_cached_entry_in_place(&mut entry, &mut self.string_pool);
             self.cache.entries.insert(key, entry);
+        }
+        if pruned {
+            self.string_pool.prune_unreferenced();
         }
 
         let cache_path = DiskIndexCache::index_file_path(&self.config.cache_dir);
@@ -298,14 +384,19 @@ impl ScanCoordinator {
         }
         let mut diagnostics: Vec<String> = Vec::new();
         if cache_mutated {
-            if let Err(err) = self.cache.save_atomic(&cache_path) {
-                diagnostics.push(format!(
-                    "Failed persisting incremental index cache {}: {err}",
-                    cache_path.display()
-                ));
-            } else {
-                self.cache.loaded_from_disk = true;
-            }
+            let now = Instant::now();
+            self.cache_dirty = true;
+            self.first_cache_dirty_at.get_or_insert(now);
+            self.last_cache_dirty_at = Some(now);
+        }
+        if persist_immediately
+            && self.cache_dirty
+            && let Err(err) = self.flush_cache_if_dirty()
+        {
+            diagnostics.push(format!(
+                "Failed persisting incremental index cache {}: {err}",
+                cache_path.display()
+            ));
         }
 
         on_progress(EngineProgress {
@@ -317,11 +408,11 @@ impl ScanCoordinator {
         });
 
         // Finalize & deduplicate per provider in deterministic key order
-        let mut sorted_keys: Vec<&String> = self.cache.entries.keys().collect();
+        let mut sorted_keys: Vec<&Arc<str>> = self.cache.entries.keys().collect();
         sorted_keys.sort();
 
-        let mut merged_requests: Vec<RawRequestRecord> = Vec::new();
-        let mut merged_sessions: HashMap<String, SessionMetadata> = HashMap::new();
+        let mut merged_requests: Vec<Arc<RawRequestRecord>> = Vec::new();
+        let mut merged_sessions: HashMap<Arc<str>, SessionMetadata> = HashMap::new();
 
         for provider in self.registry.active_providers() {
             let hid = provider.harness_id();
@@ -545,5 +636,114 @@ mod tests {
             .expect("post-reset_cache empty scan must publish snapshot");
         assert!(snap2.requests.is_empty());
         assert!(coord.run_incremental_scan_if_changed(|_| {}).is_none());
+    }
+
+    #[test]
+    fn coordinator_shares_arc_records_with_snapshot_and_reclaims_pool_on_pruning_and_reset() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data_root = workspace.path().join("antigravity_root");
+        let cache_dir = workspace.path().join("cache");
+        std::fs::create_dir_all(data_root.join("conversations")).unwrap();
+
+        let c1_path = data_root.join("conversations/c-keep.db");
+        let c2_path = data_root.join("conversations/c-delete.db");
+        write_sample_conv_db(&c1_path, 1000);
+        write_sample_conv_db(&c2_path, 2000);
+
+        let cfg = ScanConfig {
+            cache_dir,
+            custom_paths: vec![data_root],
+            include_default_roots: false,
+        };
+
+        let mut coord = ScanCoordinator::new(cfg);
+        let snap1 = coord.run_incremental_scan(|_| {});
+        assert_eq!(snap1.requests.len(), 2);
+
+        // Zero-copy Arc::ptr_eq sharing between DiskIndexCache and published AnalyticsSnapshot!
+        for req in &snap1.requests {
+            let cached_entry = coord
+                .cache
+                .entries
+                .get(req.raw.source_path.as_ref())
+                .unwrap();
+            assert!(
+                cached_entry
+                    .output
+                    .requests
+                    .iter()
+                    .any(|cached| Arc::ptr_eq(cached, &req.raw)),
+                "AnalyticsSnapshot must share Arc<RawRequestRecord> with DiskIndexCache without deep-copying"
+            );
+        }
+
+        // Drop snapshot so only cache + string_pool hold references, then delete c-delete.db
+        let pool_len_with_two = coord.string_pool_len();
+        assert!(pool_len_with_two > 0);
+        drop(snap1);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let p = PathBuf::from(format!("{}{}", c2_path.display(), suffix));
+            let _ = std::fs::remove_file(p);
+        }
+
+        let snap2 = coord
+            .run_incremental_scan_if_changed(|_| {})
+            .expect("deleting c-delete.db must trigger snapshot rebuild");
+        assert_eq!(snap2.requests.len(), 1);
+        let pool_len_after_prune = coord.string_pool_len();
+        assert!(
+            pool_len_after_prune < pool_len_with_two,
+            "pruning deleted source must reclaim unreferenced strings from StringPool ({pool_len_after_prune} < {pool_len_with_two})"
+        );
+
+        // Dropping snapshot and resetting cache must reclaim ALL pooled strings to 0
+        drop(snap2);
+        coord.reset_cache().unwrap();
+        assert_eq!(
+            coord.string_pool_len(),
+            0,
+            "reset_cache must reclaim all unreferenced interned strings"
+        );
+    }
+
+    #[test]
+    fn deferred_persist_marks_cache_dirty_until_explicit_flush() {
+        let workspace = tempfile::tempdir().unwrap();
+        let data_root = workspace.path().join("antigravity_root");
+        let cache_dir = workspace.path().join("cache");
+        std::fs::create_dir_all(data_root.join("conversations")).unwrap();
+
+        write_sample_conv_db(&data_root.join("conversations/c1.db"), 1000);
+        let cfg = ScanConfig {
+            cache_dir: cache_dir.clone(),
+            custom_paths: vec![data_root.clone()],
+            include_default_roots: false,
+        };
+        let cache_file = DiskIndexCache::index_file_path(&cache_dir);
+
+        let mut coord = ScanCoordinator::new(cfg);
+        let _ = coord.run_incremental_scan(|_| {});
+        assert!(!coord.has_dirty_cache());
+        assert!(cache_file.is_file());
+
+        // Remove disk cache sentinel and add a new DB using deferred persistence (`persist_immediately = false`)
+        std::fs::remove_file(&cache_file).unwrap();
+        write_sample_conv_db(&data_root.join("conversations/c2.db"), 2000);
+        let snap = coord
+            .run_incremental_scan_if_changed_with_persist(false, |_| {})
+            .expect("must publish in-memory snapshot immediately");
+        assert_eq!(snap.requests.len(), 2);
+        assert!(coord.has_dirty_cache());
+        assert!(
+            !cache_file.exists(),
+            "deferred persistence must skip immediate disk rewrite"
+        );
+
+        // Explicit flush persists cleanly and clears dirty flag
+        assert!(coord.flush_cache_if_dirty().unwrap());
+        assert!(!coord.has_dirty_cache());
+        assert!(cache_file.is_file());
+        assert!(!coord.flush_cache_if_dirty().unwrap());
     }
 }

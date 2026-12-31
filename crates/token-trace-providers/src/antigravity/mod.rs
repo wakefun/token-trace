@@ -175,7 +175,7 @@ mod tests {
         let db_req = finalized
             .requests
             .iter()
-            .find(|r| r.conversation_id == "conv-with-db")
+            .find(|r| r.conversation_id.as_ref() == "conv-with-db")
             .unwrap();
         assert!(!db_req.from_fallback);
         assert_eq!(db_req.tokens.total_tokens(), 5250);
@@ -190,7 +190,7 @@ mod tests {
         let fb_req = finalized
             .requests
             .iter()
-            .find(|r| r.conversation_id == "conv-dbless")
+            .find(|r| r.conversation_id.as_ref() == "conv-dbless")
             .unwrap();
         assert!(fb_req.from_fallback);
         assert_eq!(fb_req.tokens.total_tokens(), 700);

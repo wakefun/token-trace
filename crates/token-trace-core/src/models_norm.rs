@@ -93,6 +93,26 @@ pub fn normalize_model_name(
     }
 }
 
+/// Resolves legacy `"Model #<enum>"` placeholders when `resolve_model_enum` knows the enum
+/// and canonicalizes non-empty model strings (e.g. `"Gemini 4 Argon ..."` / `"(Extra High)"`).
+pub fn resolve_canonical_requested_model(requested_model: &str, model_enum: Option<u32>) -> String {
+    if requested_model.starts_with("Model #") {
+        let enum_id = model_enum.or_else(|| {
+            requested_model
+                .strip_prefix("Model #")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        });
+        if let Some(resolved) = enum_id.and_then(resolve_model_enum) {
+            return canonicalize_model_string(resolved);
+        }
+        requested_model.to_string()
+    } else if !requested_model.trim().is_empty() {
+        canonicalize_model_string(requested_model)
+    } else {
+        requested_model.to_string()
+    }
+}
+
 /// Canonicalizes a non-empty model string.
 pub fn canonicalize_model_string(name: &str) -> String {
     let trimmed = name.trim();

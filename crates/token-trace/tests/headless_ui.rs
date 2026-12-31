@@ -178,61 +178,61 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
 
     let mut sessions = HashMap::new();
     sessions.insert(
-        "conv-main-1".to_string(),
+        Arc::from("conv-main-1"),
         SessionMetadata {
-            conversation_id: "conv-main-1".to_string(),
+            conversation_id: Arc::from("conv-main-1"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Desktop),
-            title: Some("实现 Token Trace 桌面端图表与虚拟滚动表格".to_string()),
-            workspace_path: Some(r"E:\work\token-trace".to_string()),
-            git_branch: Some("feat/desktop-ui".to_string()),
-            source_path: r"C:\Users\dev\.gemini\antigravity\conversations\conv-main-1.db"
-                .to_string(),
+            title: Some(Arc::from("实现 Token Trace 桌面端图表与虚拟滚动表格")),
+            workspace_path: Some(Arc::from(r"E:\work\token-trace")),
+            git_branch: Some(Arc::from("feat/desktop-ui")),
+            source_path: Arc::from(
+                r"C:\Users\dev\.gemini\antigravity\conversations\conv-main-1.db",
+            ),
             ..Default::default()
         },
     );
     sessions.insert(
-        "conv-sub-1".to_string(),
+        Arc::from("conv-sub-1"),
         SessionMetadata {
-            conversation_id: "conv-sub-1".to_string(),
+            conversation_id: Arc::from("conv-sub-1"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Desktop),
-            title: Some("代码库研究: cpui 0.4.3 Canvas 与 Table 源码分析".to_string()),
-            workspace_path: Some(r"E:\work\token-trace".to_string()),
-            git_branch: Some("feat/desktop-ui".to_string()),
-            parent_conversation_id: Some("conv-main-1".to_string()),
-            root_conversation_id: Some("conv-main-1".to_string()),
-            subagent_type: Some("research".to_string()),
-            source_path: r"C:\Users\dev\.gemini\antigravity\conversations\conv-sub-1.db"
-                .to_string(),
+            title: Some(Arc::from("代码库研究: cpui 0.4.3 Canvas 与 Table 源码分析")),
+            workspace_path: Some(Arc::from(r"E:\work\token-trace")),
+            git_branch: Some(Arc::from("feat/desktop-ui")),
+            parent_conversation_id: Some(Arc::from("conv-main-1")),
+            root_conversation_id: Some(Arc::from("conv-main-1")),
+            subagent_type: Some(Arc::from("research")),
+            source_path: Arc::from(r"C:\Users\dev\.gemini\antigravity\conversations\conv-sub-1.db"),
             ..Default::default()
         },
     );
     sessions.insert(
-        "conv-cli-2".to_string(),
+        Arc::from("conv-cli-2"),
         SessionMetadata {
-            conversation_id: "conv-cli-2".to_string(),
+            conversation_id: Arc::from("conv-cli-2"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Cli),
-            title: Some("重构增量 SQLite WAL 暂存与零侵入单元测试".to_string()),
-            workspace_path: Some(r"D:\personal\token-trace".to_string()),
-            git_branch: Some("main".to_string()),
-            source_path: r"C:\Users\dev\.gemini\antigravity-cli\conversations\conv-cli-2.db"
-                .to_string(),
+            title: Some(Arc::from("重构增量 SQLite WAL 暂存与零侵入单元测试")),
+            workspace_path: Some(Arc::from(r"D:\personal\token-trace")),
+            git_branch: Some(Arc::from("main")),
+            source_path: Arc::from(
+                r"C:\Users\dev\.gemini\antigravity-cli\conversations\conv-cli-2.db",
+            ),
             ..Default::default()
         },
     );
     sessions.insert(
-        "conv-api-3".to_string(),
+        Arc::from("conv-api-3"),
         SessionMetadata {
-            conversation_id: "conv-api-3".to_string(),
+            conversation_id: Arc::from("conv-api-3"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Desktop),
-            title: Some("排查流式输出尾部脉冲与缓存命中骤降".to_string()),
-            workspace_path: Some(r"E:\services\inference-gateway".to_string()),
-            git_branch: Some("fix/cache-drop".to_string()),
-            source_path: r"C:\Users\dev\.gemini\antigravity\conversations\conv-api-3.db"
-                .to_string(),
+            title: Some(Arc::from("排查流式输出尾部脉冲与缓存命中骤降")),
+            workspace_path: Some(Arc::from(r"E:\services\inference-gateway")),
+            git_branch: Some(Arc::from("fix/cache-drop")),
+            source_path: Arc::from(r"C:\Users\dev\.gemini\antigravity\conversations\conv-api-3.db"),
             ..Default::default()
         },
     );
@@ -240,28 +240,28 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
     let mut raw = Vec::with_capacity(160);
 
     // 1. Healthy warm-cache turns in conv-main-1 (spread over recent hours + 2 variants)
-    raw.push(RawRequestRecord {
-        event_id: "ev-main-01".to_string(),
+    raw.push(Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-main-01"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Desktop,
-        conversation_id: "conv-main-1".to_string(),
-        execution_id: Some("exec-1".to_string()),
-        provider_request_id: Some("req-001".to_string()),
-        provider_response_id: Some("resp-001".to_string()),
+        conversation_id: Arc::from("conv-main-1"),
+        execution_id: Some(Arc::from("exec-1")),
+        provider_request_id: Some(Arc::from("req-001")),
+        provider_response_id: Some(Box::from("resp-001")),
         gen_index: 0,
         timestamp_ms: now_ms - 5 * 60_000,
         scope: RequestScope::Primary,
         subagent_type: None,
-        cascade_id: Some("conv-main-1".to_string()),
+        cascade_id: Some(Arc::from("conv-main-1")),
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model: "Gemini Neon (XHigh)".to_string(),
+        requested_model: Arc::from("Gemini Neon (XHigh)"),
         model_enum: Some(1535),
-        response_model: Some("gemini-4-neon-control".to_string()),
-        response_model_full: Some("models/gemini-4-neon-control-202605".to_string()),
-        api_provider: Some("google-antigravity".to_string()),
-        service_tier: Some("priority".to_string()),
+        response_model: Some(Arc::from("gemini-4-neon-control")),
+        response_model_full: Some(Arc::from("models/gemini-4-neon-control-202605")),
+        api_provider: Some(Arc::from("google-antigravity")),
+        service_tier: Some(Arc::from("priority")),
         tokens: NormalizedTokenUsage::from_raw(4_200, 48_600, 0, 2_450, 1_450, 1_000, true),
         timing: TimingMetrics {
             ttft_ms: Some(680),
@@ -273,28 +273,28 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
             max_tokens: 1_000_000,
             categories: vec![
                 ContextCategoryUsage {
-                    label: "系统指令与工具定义".to_string(),
+                    label: Arc::from("系统指令与工具定义"),
                     tokens: 14_200,
                     children: vec![],
                 },
                 ContextCategoryUsage {
-                    label: "历史对话上下文".to_string(),
+                    label: Arc::from("历史对话上下文"),
                     tokens: 34_400,
                     children: vec![
                         ContextCategoryUsage {
-                            label: "代码读取结果".to_string(),
+                            label: Arc::from("代码读取结果"),
                             tokens: 26_100,
                             children: vec![],
                         },
                         ContextCategoryUsage {
-                            label: "用户消息".to_string(),
+                            label: Arc::from("用户消息"),
                             tokens: 8_300,
                             children: vec![],
                         },
                     ],
                 },
                 ContextCategoryUsage {
-                    label: "本轮输出与思考".to_string(),
+                    label: Arc::from("本轮输出与思考"),
                     tokens: 6_650,
                     children: vec![],
                 },
@@ -305,33 +305,33 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
         error: None,
         retry_errors: vec![],
         step_indices: vec![1, 2],
-        source_path: r"C:\Users\dev\.gemini\antigravity\conversations\conv-main-1.db".to_string(),
+        source_path: Arc::from(r"C:\Users\dev\.gemini\antigravity\conversations\conv-main-1.db"),
         from_fallback: false,
-    });
+    }));
 
     // 2. Cache Cleared anomaly (consecutive turn <= 180s later, same model, cache dropped to 0!)
-    raw.push(RawRequestRecord {
-        event_id: "ev-main-02".to_string(),
+    raw.push(Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-main-02"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Desktop,
-        conversation_id: "conv-main-1".to_string(),
-        execution_id: Some("exec-2".to_string()),
-        provider_request_id: Some("req-002".to_string()),
-        provider_response_id: Some("resp-002".to_string()),
+        conversation_id: Arc::from("conv-main-1"),
+        execution_id: Some(Arc::from("exec-2")),
+        provider_request_id: Some(Arc::from("req-002")),
+        provider_response_id: Some(Box::from("resp-002")),
         gen_index: 1,
         timestamp_ms: now_ms - 4 * 60_000,
         scope: RequestScope::Primary,
         subagent_type: None,
-        cascade_id: Some("conv-main-1".to_string()),
+        cascade_id: Some(Arc::from("conv-main-1")),
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model: "Gemini Neon (XHigh)".to_string(),
+        requested_model: Arc::from("Gemini Neon (XHigh)"),
         model_enum: Some(1535),
-        response_model: Some("gemini-4-neon-exp-04".to_string()),
-        response_model_full: Some("models/gemini-4-neon-exp-04".to_string()),
-        api_provider: Some("google-antigravity".to_string()),
-        service_tier: Some("priority".to_string()),
+        response_model: Some(Arc::from("gemini-4-neon-exp-04")),
+        response_model_full: Some(Arc::from("models/gemini-4-neon-exp-04")),
+        api_provider: Some(Arc::from("google-antigravity")),
+        service_tier: Some(Arc::from("priority")),
         tokens: NormalizedTokenUsage::from_raw(54_800, 0, 0, 1_820, 920, 900, true),
         timing: TimingMetrics {
             ttft_ms: Some(1_950),
@@ -342,37 +342,37 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
         status: RequestStatus::Success,
         retries: 1,
         error: None,
-        retry_errors: vec![
-            "HTTP 429: transient backend rate limit, retried after 800ms".to_string(),
-        ],
+        retry_errors: vec![Box::from(
+            "HTTP 429: transient backend rate limit, retried after 800ms",
+        )],
         step_indices: vec![3],
-        source_path: r"C:\Users\dev\.gemini\antigravity\conversations\conv-main-1.db".to_string(),
+        source_path: Arc::from(r"C:\Users\dev\.gemini\antigravity\conversations\conv-main-1.db"),
         from_fallback: false,
-    });
+    }));
 
     // 3. Subagent request with Buffered Tail Flush + full ContextWindowUsage
-    raw.push(RawRequestRecord {
-        event_id: "ev-sub-buffered".to_string(),
+    raw.push(Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-sub-buffered"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Desktop,
-        conversation_id: "conv-sub-1".to_string(),
-        execution_id: Some("exec-sub-1".to_string()),
-        provider_request_id: Some("req-sub-01".to_string()),
-        provider_response_id: Some("resp-sub-01".to_string()),
+        conversation_id: Arc::from("conv-sub-1"),
+        execution_id: Some(Arc::from("exec-sub-1")),
+        provider_request_id: Some(Arc::from("req-sub-01")),
+        provider_response_id: Some(Box::from("resp-sub-01")),
         gen_index: 0,
         timestamp_ms: now_ms - 2 * 60_000,
         scope: RequestScope::Subagent,
-        subagent_type: Some("research".to_string()),
-        cascade_id: Some("conv-sub-1".to_string()),
-        parent_cascade_id: Some("conv-main-1".to_string()),
-        root_cascade_id: Some("conv-main-1".to_string()),
+        subagent_type: Some(Arc::from("research")),
+        cascade_id: Some(Arc::from("conv-sub-1")),
+        parent_cascade_id: Some(Arc::from("conv-main-1")),
+        root_cascade_id: Some(Arc::from("conv-main-1")),
         fork_source_cascade_id: None,
-        requested_model: "Gemini Helium (High)".to_string(),
+        requested_model: Arc::from("Gemini Helium (High)"),
         model_enum: Some(1556),
-        response_model: Some("gemini-4-helium-high".to_string()),
-        response_model_full: Some("models/gemini-4-helium-high".to_string()),
-        api_provider: Some("google-antigravity".to_string()),
-        service_tier: Some("standard".to_string()),
+        response_model: Some(Arc::from("gemini-4-helium-high")),
+        response_model_full: Some(Arc::from("models/gemini-4-helium-high")),
+        api_provider: Some(Arc::from("google-antigravity")),
+        service_tier: Some(Arc::from("standard")),
         tokens: NormalizedTokenUsage::from_raw(3_150, 29_850, 1_200, 1_400, 820, 580, true),
         timing: TimingMetrics {
             ttft_ms: Some(11_800),
@@ -384,12 +384,12 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
             max_tokens: 200_000,
             categories: vec![
                 ContextCategoryUsage {
-                    label: "系统提示".to_string(),
+                    label: Arc::from("系统提示"),
                     tokens: 6_200,
                     children: vec![],
                 },
                 ContextCategoryUsage {
-                    label: "文件检索内容".to_string(),
+                    label: Arc::from("文件检索内容"),
                     tokens: 29_400,
                     children: vec![],
                 },
@@ -400,32 +400,32 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
         error: None,
         retry_errors: vec![],
         step_indices: vec![1],
-        source_path: r"C:\Users\dev\.gemini\antigravity\conversations\conv-sub-1.db".to_string(),
+        source_path: Arc::from(r"C:\Users\dev\.gemini\antigravity\conversations\conv-sub-1.db"),
         from_fallback: false,
-    });
+    }));
 
     // 4. Context Compaction request
-    raw.push(RawRequestRecord {
-        event_id: "ev-compaction-01".to_string(),
+    raw.push(Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-compaction-01"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Desktop,
-        conversation_id: "conv-main-1".to_string(),
-        execution_id: Some("exec-comp".to_string()),
-        provider_request_id: Some("req-comp-01".to_string()),
-        provider_response_id: Some("resp-comp-01".to_string()),
+        conversation_id: Arc::from("conv-main-1"),
+        execution_id: Some(Arc::from("exec-comp")),
+        provider_request_id: Some(Arc::from("req-comp-01")),
+        provider_response_id: Some(Box::from("resp-comp-01")),
         gen_index: 2,
         timestamp_ms: now_ms - 60_000,
         scope: RequestScope::Compaction,
         subagent_type: None,
-        cascade_id: Some("conv-main-1".to_string()),
+        cascade_id: Some(Arc::from("conv-main-1")),
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model: "Gemini Carbon (High)".to_string(),
+        requested_model: Arc::from("Gemini Carbon (High)"),
         model_enum: Some(1427),
-        response_model: Some("gemini-4-carbon-high".to_string()),
+        response_model: Some(Arc::from("gemini-4-carbon-high")),
         response_model_full: None,
-        api_provider: Some("google-antigravity".to_string()),
+        api_provider: Some(Arc::from("google-antigravity")),
         service_tier: None,
         tokens: NormalizedTokenUsage::from_raw(12_400, 38_000, 0, 1_120, 0, 1_120, true),
         timing: TimingMetrics {
@@ -439,19 +439,19 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
         error: None,
         retry_errors: vec![],
         step_indices: vec![10],
-        source_path: r"C:\Users\dev\.gemini\antigravity\conversations\conv-main-1.db".to_string(),
+        source_path: Arc::from(r"C:\Users\dev\.gemini\antigravity\conversations\conv-main-1.db"),
         from_fallback: false,
-    });
+    }));
 
     // 5. Cross-family Mismatch + Error request in CLI session
-    raw.push(RawRequestRecord {
-        event_id: "ev-cli-mismatch".to_string(),
+    raw.push(Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-cli-mismatch"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Cli,
-        conversation_id: "conv-cli-2".to_string(),
-        execution_id: Some("exec-cli-1".to_string()),
-        provider_request_id: Some("req-cli-01".to_string()),
-        provider_response_id: Some("resp-cli-01".to_string()),
+        conversation_id: Arc::from("conv-cli-2"),
+        execution_id: Some(Arc::from("exec-cli-1")),
+        provider_request_id: Some(Arc::from("req-cli-01")),
+        provider_response_id: Some(Box::from("resp-cli-01")),
         gen_index: 0,
         timestamp_ms: now_ms - 3 * 3_600_000,
         scope: RequestScope::Primary,
@@ -460,11 +460,11 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model: "Claude Opus 4.6".to_string(),
+        requested_model: Arc::from("Claude Opus 4.6"),
         model_enum: None,
-        response_model: Some("gemini-2.5-flash".to_string()),
-        response_model_full: Some("models/gemini-2.5-flash-fallback".to_string()),
-        api_provider: Some("anthropic-bridge".to_string()),
+        response_model: Some(Arc::from("gemini-2.5-flash")),
+        response_model_full: Some(Arc::from("models/gemini-2.5-flash-fallback")),
+        api_provider: Some(Arc::from("anthropic-bridge")),
         service_tier: None,
         tokens: NormalizedTokenUsage::from_raw(8_400, 18_200, 0, 960, 260, 700, true),
         timing: TimingMetrics {
@@ -475,16 +475,17 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
         context_window: None,
         status: RequestStatus::Error,
         retries: 2,
-        error: Some("Upstream stream terminated unexpectedly (DEADLINE_EXCEEDED)".to_string()),
+        error: Some(Box::from(
+            "Upstream stream terminated unexpectedly (DEADLINE_EXCEEDED)",
+        )),
         retry_errors: vec![
-            "attempt 1: 503 Service Unavailable".to_string(),
-            "attempt 2: DEADLINE_EXCEEDED".to_string(),
+            Box::from("attempt 1: 503 Service Unavailable"),
+            Box::from("attempt 2: DEADLINE_EXCEEDED"),
         ],
         step_indices: vec![1],
-        source_path: r"C:\Users\dev\.gemini\antigravity-cli\conversations\conv-cli-2.db"
-            .to_string(),
+        source_path: Arc::from(r"C:\Users\dev\.gemini\antigravity-cli\conversations\conv-cli-2.db"),
         from_fallback: false,
-    });
+    }));
 
     // 6. Spread rich historical telemetry across the last 40 days for charts, heatmap & health matrix
     let models = [
@@ -516,28 +517,28 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
             let stream = 4_200 + ((day as u64 * 419 + t as u64 * 733) % 18_500);
             let is_err = day % 11 == 3 && t == 0;
 
-            raw.push(RawRequestRecord {
-                event_id: format!("ev-hist-d{day}-t{t}"),
+            raw.push(Arc::new(RawRequestRecord {
+                event_id: Arc::from(format!("ev-hist-d{day}-t{t}")),
                 harness: HarnessId::GoogleAntigravity,
                 sub_source: sub,
-                conversation_id: cid.to_string(),
-                execution_id: Some(format!("exec-h-{day}-{t}")),
-                provider_request_id: Some(format!("pr-{day}-{t}")),
-                provider_response_id: Some(format!("ps-{day}-{t}")),
+                conversation_id: Arc::from(cid),
+                execution_id: Some(Arc::from(format!("exec-h-{day}-{t}"))),
+                provider_request_id: Some(Arc::from(format!("pr-{day}-{t}"))),
+                provider_response_id: Some(Box::from(format!("ps-{day}-{t}"))),
                 gen_index: (day * 10 + t) as u32,
                 timestamp_ms: ts,
                 scope: RequestScope::Primary,
                 subagent_type: None,
-                cascade_id: Some(cid.to_string()),
+                cascade_id: Some(Arc::from(cid)),
                 parent_cascade_id: None,
                 root_cascade_id: None,
                 fork_source_cascade_id: None,
-                requested_model: req_m.to_string(),
+                requested_model: Arc::from(req_m),
                 model_enum: (menum > 0).then_some(menum),
-                response_model: Some(resp_m.to_string()),
+                response_model: Some(Arc::from(resp_m)),
                 response_model_full: None,
-                api_provider: Some("google-antigravity".to_string()),
-                service_tier: Some("standard".to_string()),
+                api_provider: Some(Arc::from("google-antigravity")),
+                service_tier: Some(Arc::from("standard")),
                 tokens: NormalizedTokenUsage::from_raw(
                     uncached, cached, 0, out, thinking, visible, true,
                 ),
@@ -553,12 +554,14 @@ fn build_rich_fixture_snapshot() -> Arc<AnalyticsSnapshot> {
                     RequestStatus::Success
                 },
                 retries: u32::from(is_err),
-                error: is_err.then(|| "Transient 502 Bad Gateway".to_string()),
+                error: is_err.then(|| Box::from("Transient 502 Bad Gateway")),
                 retry_errors: vec![],
                 step_indices: vec![],
-                source_path: format!(r"C:\Users\dev\.gemini\antigravity\conversations\{cid}.db"),
+                source_path: Arc::from(format!(
+                    r"C:\Users\dev\.gemini\antigravity\conversations\{cid}.db"
+                )),
                 from_fallback: false,
-            });
+            }));
         }
     }
 
@@ -927,13 +930,13 @@ fn requests_table_50k_virtualization_detail_sheet_live_selection_and_export() {
 
     // Verify live background prepend preserves selection anchored on `ev-sub-buffered`!
     let old_row_idx = h.app.selected_row.unwrap();
-    let mut updated_raw: Vec<RawRequestRecord> =
-        snap.requests.iter().map(|r| r.raw.clone()).collect();
+    let mut updated_raw: Vec<Arc<RawRequestRecord>> =
+        snap.requests.iter().map(|r| Arc::clone(&r.raw)).collect();
     for k in 0..5 {
-        let mut newer = updated_raw[0].clone();
-        newer.event_id = format!("ev-live-prepend-{k}");
+        let mut newer = (*updated_raw[0]).clone();
+        newer.event_id = Arc::from(format!("ev-live-prepend-{k}"));
         newer.timestamp_ms = fixed_now().timestamp_millis() + (k as i64 + 1) * 10_000;
-        updated_raw.push(newer);
+        updated_raw.push(Arc::new(newer));
     }
     let mut detected = HashSet::new();
     detected.insert(HarnessId::GoogleAntigravity);
@@ -1006,16 +1009,19 @@ fn requests_table_50k_virtualization_detail_sheet_live_selection_and_export() {
     // Part B: 50,000-row Virtualized Table Stress Test (must render smoothly in milliseconds!)
     let mut bulk_raw = Vec::with_capacity(50_000);
     let base_ts = fixed_now().timestamp_millis();
+    let bulk_model: Arc<str> = Arc::from("Gemini Neon (XHigh)");
+    let bulk_resp: Arc<str> = Arc::from("gemini-4-neon-control");
+    let bulk_path: Arc<str> = Arc::from("bulk.db");
     for i in 0..50_000u32 {
-        bulk_raw.push(RawRequestRecord {
-            event_id: format!("ev-50k-{i}"),
+        bulk_raw.push(Arc::new(RawRequestRecord {
+            event_id: Arc::from(format!("ev-50k-{i}")),
             harness: HarnessId::GoogleAntigravity,
             sub_source: if i % 5 == 0 {
                 SubSource::Cli
             } else {
                 SubSource::Desktop
             },
-            conversation_id: format!("conv-{}", i / 20),
+            conversation_id: Arc::from(format!("conv-{}", i / 20)),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -1027,9 +1033,9 @@ fn requests_table_50k_virtualization_detail_sheet_live_selection_and_export() {
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Neon (XHigh)".to_string(),
+            requested_model: Arc::clone(&bulk_model),
             model_enum: Some(1535),
-            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model: Some(Arc::clone(&bulk_resp)),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -1045,9 +1051,9 @@ fn requests_table_50k_virtualization_detail_sheet_live_selection_and_export() {
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "bulk.db".to_string(),
+            source_path: Arc::clone(&bulk_path),
             from_fallback: false,
-        });
+        }));
     }
     let bulk_snap = Arc::new(build_snapshot_with_tz(
         bulk_raw,
@@ -2001,15 +2007,15 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
 
     let mut sessions = HashMap::new();
     sessions.insert(
-        "conv-compact".to_string(),
+        Arc::from("conv-compact"),
         SessionMetadata {
-            conversation_id: "conv-compact".to_string(),
+            conversation_id: Arc::from("conv-compact"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Desktop),
-            title: Some("紧凑追踪列表回归会话".to_string()),
-            workspace_path: Some(r"E:\hidden-parent\hidden-project".to_string()),
-            git_branch: Some("feat/never-in-list".to_string()),
-            source_path: "compact.db".to_string(),
+            title: Some(Arc::from("紧凑追踪列表回归会话")),
+            workspace_path: Some(Arc::from(r"E:\hidden-parent\hidden-project")),
+            git_branch: Some(Arc::from("feat/never-in-list")),
+            source_path: Arc::from("compact.db"),
             ..Default::default()
         },
     );
@@ -2023,11 +2029,11 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
     // Row 0 (newest): Variant (`Gemini Neon (XHigh)` -> `gemini-4-neon-control`) -> MUST expand to 2 lines!
     let raws = vec![
         // Primer turn (row 3)
-        RawRequestRecord {
-            event_id: "ev-primer".to_string(),
+        Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-primer"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-compact".to_string(),
+            conversation_id: Arc::from("conv-compact"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -2035,13 +2041,13 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             timestamp_ms: now_ms - 4 * 60_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-compact".to_string()),
+            cascade_id: Some(Arc::from("conv-compact")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Helium (XHigh)".to_string(),
+            requested_model: Arc::from("Gemini Helium (XHigh)"),
             model_enum: Some(1559),
-            response_model: Some("gemini-4-helium".to_string()),
+            response_model: Some(Arc::from("gemini-4-helium")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -2057,15 +2063,15 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "compact.db".to_string(),
+            source_path: Arc::from("compact.db"),
             from_fallback: false,
-        },
+        }),
         // Matched row WITH thinking=80, output=100, ttft=640, AND Cache Cleared anomaly (row 2)
-        RawRequestRecord {
-            event_id: "ev-matched-rich".to_string(),
+        Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-matched-rich"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-compact".to_string(),
+            conversation_id: Arc::from("conv-compact"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -2073,13 +2079,13 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             timestamp_ms: now_ms - 3 * 60_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-compact".to_string()),
+            cascade_id: Some(Arc::from("conv-compact")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Helium (XHigh)".to_string(),
+            requested_model: Arc::from("Gemini Helium (XHigh)"),
             model_enum: Some(1559),
-            response_model: Some("gemini-4-helium".to_string()),
+            response_model: Some(Arc::from("gemini-4-helium")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -2095,15 +2101,15 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "compact.db".to_string(),
+            source_path: Arc::from("compact.db"),
             from_fallback: false,
-        },
+        }),
         // Matched row WITH output=120, thinking=0 (row 1)
-        RawRequestRecord {
-            event_id: "ev-matched-no-think".to_string(),
+        Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-matched-no-think"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-compact".to_string(),
+            conversation_id: Arc::from("conv-compact"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -2111,13 +2117,13 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             timestamp_ms: now_ms - 2 * 60_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-compact".to_string()),
+            cascade_id: Some(Arc::from("conv-compact")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Carbon (High)".to_string(),
+            requested_model: Arc::from("Gemini Carbon (High)"),
             model_enum: Some(1427),
-            response_model: Some("gemini-4-carbon".to_string()),
+            response_model: Some(Arc::from("gemini-4-carbon")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -2133,15 +2139,15 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "compact.db".to_string(),
+            source_path: Arc::from("compact.db"),
             from_fallback: false,
-        },
+        }),
         // Variant row (`gemini-4-neon-control`) (row 1)
-        RawRequestRecord {
-            event_id: "ev-variant".to_string(),
+        Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-variant"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-compact".to_string(),
+            conversation_id: Arc::from("conv-compact"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -2149,13 +2155,13 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             timestamp_ms: now_ms - 60_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-compact".to_string()),
+            cascade_id: Some(Arc::from("conv-compact")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Neon (XHigh)".to_string(),
+            requested_model: Arc::from("Gemini Neon (XHigh)"),
             model_enum: Some(1535),
-            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model: Some(Arc::from("gemini-4-neon-control")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -2171,15 +2177,15 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "compact.db".to_string(),
+            source_path: Arc::from("compact.db"),
             from_fallback: false,
-        },
+        }),
         // Mismatch row (`Gemini Neon (XHigh)` -> `gemini-4-hydrogen`) (row 0)
-        RawRequestRecord {
-            event_id: "ev-mismatch".to_string(),
+        Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-mismatch"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-compact".to_string(),
+            conversation_id: Arc::from("conv-compact"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -2187,13 +2193,13 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             timestamp_ms: now_ms - 30_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-compact".to_string()),
+            cascade_id: Some(Arc::from("conv-compact")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Neon (XHigh)".to_string(),
+            requested_model: Arc::from("Gemini Neon (XHigh)"),
             model_enum: Some(1535),
-            response_model: Some("gemini-4-hydrogen".to_string()),
+            response_model: Some(Arc::from("gemini-4-hydrogen")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -2209,9 +2215,9 @@ fn requests_variable_height_purple_thinking_column_resize_and_no_project_text() 
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "compact.db".to_string(),
+            source_path: Arc::from("compact.db"),
             from_fallback: false,
-        },
+        }),
     ];
 
     let mut detected = HashSet::new();
@@ -2427,26 +2433,26 @@ fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_
 
     let mut sessions = HashMap::new();
     sessions.insert(
-        "conv-detail-zero".to_string(),
+        Arc::from("conv-detail-zero"),
         SessionMetadata {
-            conversation_id: "conv-detail-zero".to_string(),
+            conversation_id: Arc::from("conv-detail-zero"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Desktop),
-            title: Some("请求详情零值过滤测试会话".to_string()),
-            workspace_path: Some(r"E:\work\token-trace".to_string()),
-            git_branch: Some("main".to_string()),
-            source_path: r"C:\data\conv-detail-zero.db".to_string(),
+            title: Some(Arc::from("请求详情零值过滤测试会话")),
+            workspace_path: Some(Arc::from(r"E:\work\token-trace")),
+            git_branch: Some(Arc::from("main")),
+            source_path: Arc::from(r"C:\data\conv-detail-zero.db"),
             ..Default::default()
         },
     );
 
     // Request 1 (newest, row 0): Partial-zero request with unknown cost, cache_read=0, cache_write=0,
     // thinking=0, zero + positive context categories, and ttft_ms=Some(0).
-    let partial_zero = RawRequestRecord {
-        event_id: "ev-partial-zero".to_string(),
+    let partial_zero = Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-partial-zero"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Desktop,
-        conversation_id: "conv-detail-zero".to_string(),
+        conversation_id: Arc::from("conv-detail-zero"),
         execution_id: None,
         provider_request_id: None,
         provider_response_id: None,
@@ -2454,15 +2460,15 @@ fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_
         timestamp_ms: now_ms - 10_000,
         scope: RequestScope::Primary,
         subagent_type: None,
-        cascade_id: Some("conv-detail-zero".to_string()),
+        cascade_id: Some(Arc::from("conv-detail-zero")),
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model: "my-unmapped-custom-model".to_string(),
+        requested_model: Arc::from("my-unmapped-custom-model"),
         model_enum: None,
         response_model: None,
         response_model_full: None,
-        api_provider: Some("custom-provider".to_string()),
+        api_provider: Some(Arc::from("custom-provider")),
         service_tier: None,
         tokens: NormalizedTokenUsage::from_raw(1_500, 0, 0, 250, 0, 250, true),
         timing: TimingMetrics {
@@ -2475,35 +2481,35 @@ fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_
             max_tokens: 200_000,
             categories: vec![
                 ContextCategoryUsage {
-                    label: "系统提示".to_string(),
+                    label: Arc::from("系统提示"),
                     tokens: 1_250,
                     children: vec![],
                 },
                 ContextCategoryUsage {
-                    label: "零值空分类".to_string(),
+                    label: Arc::from("零值空分类"),
                     tokens: 0,
                     children: vec![],
                 },
                 ContextCategoryUsage {
-                    label: "全零父分类".to_string(),
+                    label: Arc::from("全零父分类"),
                     tokens: 0,
                     children: vec![ContextCategoryUsage {
-                        label: "全零子分类".to_string(),
+                        label: Arc::from("全零子分类"),
                         tokens: 0,
                         children: vec![],
                     }],
                 },
                 ContextCategoryUsage {
-                    label: "含正子项分类".to_string(),
+                    label: Arc::from("含正子项分类"),
                     tokens: 0,
                     children: vec![
                         ContextCategoryUsage {
-                            label: "零值兄弟子项".to_string(),
+                            label: Arc::from("零值兄弟子项"),
                             tokens: 0,
                             children: vec![],
                         },
                         ContextCategoryUsage {
-                            label: "正值子项".to_string(),
+                            label: Arc::from("正值子项"),
                             tokens: 500,
                             children: vec![],
                         },
@@ -2516,16 +2522,16 @@ fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_
         error: None,
         retry_errors: vec![],
         step_indices: vec![],
-        source_path: r"C:\data\conv-detail-zero.db".to_string(),
+        source_path: Arc::from(r"C:\data\conv-detail-zero.db"),
         from_fallback: false,
-    };
+    });
 
     // Request 2 (row 1): All-zero aborted request (0 tokens, $0.00 cost, 0ms timing, 0-used context window).
-    let all_zero = RawRequestRecord {
-        event_id: "ev-all-zero".to_string(),
+    let all_zero = Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-all-zero"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Desktop,
-        conversation_id: "conv-detail-zero".to_string(),
+        conversation_id: Arc::from("conv-detail-zero"),
         execution_id: None,
         provider_request_id: None,
         provider_response_id: None,
@@ -2533,15 +2539,15 @@ fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_
         timestamp_ms: now_ms - 60_000,
         scope: RequestScope::Primary,
         subagent_type: None,
-        cascade_id: Some("conv-detail-zero".to_string()),
+        cascade_id: Some(Arc::from("conv-detail-zero")),
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model: "Gemini Neon (XHigh)".to_string(),
+        requested_model: Arc::from("Gemini Neon (XHigh)"),
         model_enum: Some(1535),
         response_model: None,
         response_model_full: None,
-        api_provider: Some("google-antigravity".to_string()),
+        api_provider: Some(Arc::from("google-antigravity")),
         service_tier: None,
         tokens: NormalizedTokenUsage::from_raw(0, 0, 0, 0, 0, 0, true),
         timing: TimingMetrics {
@@ -2553,7 +2559,7 @@ fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_
             used_tokens: 0,
             max_tokens: 200_000,
             categories: vec![ContextCategoryUsage {
-                label: "空分类".to_string(),
+                label: Arc::from("空分类"),
                 tokens: 0,
                 children: vec![],
             }],
@@ -2563,9 +2569,9 @@ fn detail_sheet_omits_zero_value_fields_and_always_shows_project_with_workspace_
         error: None,
         retry_errors: vec![],
         step_indices: vec![],
-        source_path: r"C:\data\conv-detail-zero.db".to_string(),
+        source_path: Arc::from(r"C:\data\conv-detail-zero.db"),
         from_fallback: false,
-    };
+    });
 
     let mut detected = HashSet::new();
     detected.insert(HarnessId::GoogleAntigravity);
@@ -2726,42 +2732,42 @@ fn build_live_update_snapshot(
     let now_ms = fixed_now().timestamp_millis();
     let mut sessions = HashMap::new();
     sessions.insert(
-        "conv-live".to_string(),
+        Arc::from("conv-live"),
         SessionMetadata {
-            conversation_id: "conv-live".to_string(),
+            conversation_id: Arc::from("conv-live"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Desktop),
-            title: Some("实时监听稳态测试会话".to_string()),
-            workspace_path: Some(r"E:\work\token-trace".to_string()),
-            git_branch: Some("main".to_string()),
-            source_path: r"C:\data\conv-live.db".to_string(),
+            title: Some(Arc::from("实时监听稳态测试会话")),
+            workspace_path: Some(Arc::from(r"E:\work\token-trace")),
+            git_branch: Some(Arc::from("main")),
+            source_path: Arc::from(r"C:\data\conv-live.db"),
             ..Default::default()
         },
     );
 
     let mut raw = Vec::new();
     for idx in 0..=extra_requests {
-        raw.push(RawRequestRecord {
-            event_id: format!("ev-live-{idx}"),
+        raw.push(Arc::new(RawRequestRecord {
+            event_id: Arc::from(format!("ev-live-{idx}")),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-live".to_string(),
-            execution_id: Some(format!("exec-live-{idx}")),
-            provider_request_id: Some(format!("req-live-{idx}")),
+            conversation_id: Arc::from("conv-live"),
+            execution_id: Some(Arc::from(format!("exec-live-{idx}"))),
+            provider_request_id: Some(Arc::from(format!("req-live-{idx}"))),
             provider_response_id: None,
             gen_index: idx as u32,
             timestamp_ms: now_ms - (10 - idx.min(9) as i64) * 1_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-live".to_string()),
+            cascade_id: Some(Arc::from("conv-live")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Neon (XHigh)".to_string(),
+            requested_model: Arc::from("Gemini Neon (XHigh)"),
             model_enum: Some(1535),
-            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model: Some(Arc::from("gemini-4-neon-control")),
             response_model_full: None,
-            api_provider: Some("google-antigravity".to_string()),
+            api_provider: Some(Arc::from("google-antigravity")),
             service_tier: None,
             tokens: NormalizedTokenUsage::from_raw(1_000, 10_000, 0, 500, 200, 300, true),
             timing: TimingMetrics {
@@ -2775,9 +2781,9 @@ fn build_live_update_snapshot(
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: r"C:\data\conv-live.db".to_string(),
+            source_path: Arc::from(r"C:\data\conv-live.db"),
             from_fallback: false,
-        });
+        }));
     }
 
     let mut detected = HashSet::new();
@@ -3611,43 +3617,43 @@ fn requests_table_10_columns_unclipped_at_1540x920_and_lockstep_horizontal_scrol
 
     let mut sessions = HashMap::new();
     sessions.insert(
-        "conv-wide-check".to_string(),
+        Arc::from("conv-wide-check"),
         SessionMetadata {
-            conversation_id: "conv-wide-check".to_string(),
+            conversation_id: Arc::from("conv-wide-check"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Desktop),
-            title: Some("星轨遥测 10 列零裁切与横向同步滚动验证会话".to_string()),
-            workspace_path: Some(r"E:\work\token-trace".to_string()),
-            git_branch: Some("main".to_string()),
-            source_path: "wide.db".to_string(),
+            title: Some(Arc::from("星轨遥测 10 列零裁切与横向同步滚动验证会话")),
+            workspace_path: Some(Arc::from(r"E:\work\token-trace")),
+            git_branch: Some(Arc::from("main")),
+            source_path: Arc::from("wide.db"),
             ..Default::default()
         },
     );
 
     // Buffered-tail row whose speed + TTFT renders `142.8 tok/s [尾]` + `· 1.95s`
     // (1428 output tokens / 10_000ms total = 142.8 tok/s; streaming_ms = 200ms < 1500ms & < 6% of total)
-    let buffered_tail_req = RawRequestRecord {
-        event_id: "ev-tail-142".to_string(),
+    let buffered_tail_req = Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-tail-142"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Desktop,
-        conversation_id: "conv-wide-check".to_string(),
+        conversation_id: Arc::from("conv-wide-check"),
         execution_id: None,
         provider_request_id: None,
         provider_response_id: None,
         gen_index: 0,
         timestamp_ms: now_ms - 30_000,
         scope: RequestScope::Subagent,
-        subagent_type: Some("research".to_string()),
-        cascade_id: Some("conv-wide-check".to_string()),
+        subagent_type: Some(Arc::from("research")),
+        cascade_id: Some(Arc::from("conv-wide-check")),
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model: "Gemini Neon (XHigh)".to_string(),
+        requested_model: Arc::from("Gemini Neon (XHigh)"),
         model_enum: Some(1535),
-        response_model: Some("gemini-4-neon-control".to_string()),
+        response_model: Some(Arc::from("gemini-4-neon-control")),
         response_model_full: None,
-        api_provider: Some("google-antigravity".to_string()),
-        service_tier: Some("priority".to_string()),
+        api_provider: Some(Arc::from("google-antigravity")),
+        service_tier: Some(Arc::from("priority")),
         tokens: NormalizedTokenUsage::from_raw(45_000, 120_000, 0, 1_428, 728, 700, true),
         timing: TimingMetrics {
             ttft_ms: Some(1_950),
@@ -3660,9 +3666,9 @@ fn requests_table_10_columns_unclipped_at_1540x920_and_lockstep_horizontal_scrol
         error: None,
         retry_errors: vec![],
         step_indices: vec![],
-        source_path: "wide.db".to_string(),
+        source_path: Arc::from("wide.db"),
         from_fallback: false,
-    };
+    });
 
     let mut detected = HashSet::new();
     detected.insert(HarnessId::GoogleAntigravity);
@@ -4007,11 +4013,11 @@ fn overview_anomaly_pulse_bar_jumps_with_tab_persistence_and_shows_healthy_badge
 
     // Part B: Zero-anomaly clean dataset -> shows calm green health badge & zero warning buttons
     let now_ms = fixed_now().timestamp_millis();
-    let clean_raw = vec![RawRequestRecord {
-        event_id: "ev-clean-1".to_string(),
+    let clean_raw = vec![Arc::new(RawRequestRecord {
+        event_id: Arc::from("ev-clean-1"),
         harness: HarnessId::GoogleAntigravity,
         sub_source: SubSource::Desktop,
-        conversation_id: "conv-clean".to_string(),
+        conversation_id: Arc::from("conv-clean"),
         execution_id: None,
         provider_request_id: None,
         provider_response_id: None,
@@ -4019,16 +4025,16 @@ fn overview_anomaly_pulse_bar_jumps_with_tab_persistence_and_shows_healthy_badge
         timestamp_ms: now_ms - 60_000,
         scope: RequestScope::Primary,
         subagent_type: None,
-        cascade_id: Some("conv-clean".to_string()),
+        cascade_id: Some(Arc::from("conv-clean")),
         parent_cascade_id: None,
         root_cascade_id: None,
         fork_source_cascade_id: None,
-        requested_model: "Gemini Neon (XHigh)".to_string(),
+        requested_model: Arc::from("Gemini Neon (XHigh)"),
         model_enum: Some(1535),
-        response_model: Some("gemini-4-neon".to_string()),
+        response_model: Some(Arc::from("gemini-4-neon")),
         response_model_full: None,
-        api_provider: Some("google-antigravity".to_string()),
-        service_tier: Some("standard".to_string()),
+        api_provider: Some(Arc::from("google-antigravity")),
+        service_tier: Some(Arc::from("standard")),
         tokens: NormalizedTokenUsage::from_raw(2_000, 18_000, 0, 800, 300, 500, true),
         timing: TimingMetrics {
             ttft_ms: Some(500),
@@ -4041,9 +4047,9 @@ fn overview_anomaly_pulse_bar_jumps_with_tab_persistence_and_shows_healthy_badge
         error: None,
         retry_errors: vec![],
         step_indices: vec![],
-        source_path: "clean.db".to_string(),
+        source_path: Arc::from("clean.db"),
         from_fallback: false,
-    }];
+    })];
     let mut detected = HashSet::new();
     detected.insert(HarnessId::GoogleAntigravity);
     let clean_snap = Arc::new(build_snapshot_with_tz(
@@ -4368,26 +4374,26 @@ fn requests_workbench_toolbar_density_persisted_widths_and_inline_micro_bars() {
 
     let mut sessions = HashMap::new();
     sessions.insert(
-        "conv-wb".to_string(),
+        Arc::from("conv-wb"),
         SessionMetadata {
-            conversation_id: "conv-wb".to_string(),
+            conversation_id: Arc::from("conv-wb"),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(SubSource::Desktop),
-            title: Some("请求工作台微条与密度回归会话".to_string()),
-            workspace_path: Some(r"E:\work\token-trace".to_string()),
-            git_branch: Some("main".to_string()),
-            source_path: "wb.db".to_string(),
+            title: Some(Arc::from("请求工作台微条与密度回归会话")),
+            workspace_path: Some(Arc::from(r"E:\work\token-trace")),
+            git_branch: Some(Arc::from("main")),
+            source_path: Arc::from("wb.db"),
             ..Default::default()
         },
     );
 
     let raws = vec![
         // Row 2: Matched row with NO cache_hit_rate (0 input) and 0 output -> no micro-bars!
-        RawRequestRecord {
-            event_id: "ev-wb-empty".to_string(),
+        Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-wb-empty"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-wb".to_string(),
+            conversation_id: Arc::from("conv-wb"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -4395,13 +4401,13 @@ fn requests_workbench_toolbar_density_persisted_widths_and_inline_micro_bars() {
             timestamp_ms: now_ms - 180_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-wb".to_string()),
+            cascade_id: Some(Arc::from("conv-wb")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Carbon (High)".to_string(),
+            requested_model: Arc::from("Gemini Carbon (High)"),
             model_enum: Some(1427),
-            response_model: Some("gemini-4-carbon".to_string()),
+            response_model: Some(Arc::from("gemini-4-carbon")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -4413,15 +4419,15 @@ fn requests_workbench_toolbar_density_persisted_widths_and_inline_micro_bars() {
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "wb.db".to_string(),
+            source_path: Arc::from("wb.db"),
             from_fallback: false,
-        },
+        }),
         // Row 1: Matched row WITH cache_hit_rate and thinking/output -> both inline 2px micro-bars!
-        RawRequestRecord {
-            event_id: "ev-wb-matched".to_string(),
+        Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-wb-matched"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-wb".to_string(),
+            conversation_id: Arc::from("conv-wb"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -4429,13 +4435,13 @@ fn requests_workbench_toolbar_density_persisted_widths_and_inline_micro_bars() {
             timestamp_ms: now_ms - 120_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-wb".to_string()),
+            cascade_id: Some(Arc::from("conv-wb")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Helium (XHigh)".to_string(),
+            requested_model: Arc::from("Gemini Helium (XHigh)"),
             model_enum: Some(1559),
-            response_model: Some("gemini-4-helium".to_string()),
+            response_model: Some(Arc::from("gemini-4-helium")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -4451,15 +4457,15 @@ fn requests_workbench_toolbar_density_persisted_widths_and_inline_micro_bars() {
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "wb.db".to_string(),
+            source_path: Arc::from("wb.db"),
             from_fallback: false,
-        },
+        }),
         // Row 0: Variant row -> 2 lines taller than Matched in both densities!
-        RawRequestRecord {
-            event_id: "ev-wb-variant".to_string(),
+        Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-wb-variant"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-wb".to_string(),
+            conversation_id: Arc::from("conv-wb"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -4467,13 +4473,13 @@ fn requests_workbench_toolbar_density_persisted_widths_and_inline_micro_bars() {
             timestamp_ms: now_ms - 60_000,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some("conv-wb".to_string()),
+            cascade_id: Some(Arc::from("conv-wb")),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Neon (XHigh)".to_string(),
+            requested_model: Arc::from("Gemini Neon (XHigh)"),
             model_enum: Some(1535),
-            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model: Some(Arc::from("gemini-4-neon-control")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -4489,9 +4495,9 @@ fn requests_workbench_toolbar_density_persisted_widths_and_inline_micro_bars() {
             error: None,
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: "wb.db".to_string(),
+            source_path: Arc::from("wb.db"),
             from_fallback: false,
-        },
+        }),
     ];
 
     let mut detected = HashSet::new();

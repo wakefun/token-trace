@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
@@ -11,12 +12,14 @@ use crate::analytics::{
 use crate::catalog::{HARNESS_CATALOG, HarnessId, ImplementationStatus};
 use crate::filter::{FilterState, SortState, TimeRangePreset};
 use crate::model::{
-    RawRequestRecord, RequestRecord, RequestScope, RequestStatus, SessionMetadata, SubSource,
+    RawRequestRecord, RequestRecord, RequestScope, RequestStatus, RoutingStatus, SessionMetadata,
+    SubSource,
 };
 use crate::models_norm::{
-    canonicalize_model_string, classify_routing_with_enum, parse_model_identity, resolve_model_enum,
+    classify_routing_with_enum, parse_model_identity, resolve_canonical_requested_model,
 };
-use crate::pricing::estimate_cost;
+use crate::pricing::{ModelPricingRate, estimate_cost_with_rate, lookup_pricing_by_family};
+use crate::string_pool::StringPool;
 
 /// Summary of indexing scan performance and coverage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +49,7 @@ pub struct HarnessStatsSummary {
 pub struct AnalyticsSnapshot {
     pub generated_at_ms: i64,
     pub requests: Vec<RequestRecord>,
-    pub sessions: HashMap<String, SessionMetadata>,
+    pub sessions: HashMap<Arc<str>, SessionMetadata>,
     pub harness_summaries: Vec<HarnessStatsSummary>,
     pub available_models: Vec<String>,
     pub available_projects: Vec<String>,
@@ -66,8 +69,8 @@ impl AnalyticsSnapshot {
 
 /// Builds a normalized, pre-enriched `AnalyticsSnapshot` using the host local timezone.
 pub fn build_snapshot(
-    raw_requests: Vec<RawRequestRecord>,
-    sessions: HashMap<String, SessionMetadata>,
+    raw_requests: Vec<Arc<RawRequestRecord>>,
+    sessions: HashMap<Arc<str>, SessionMetadata>,
     detected_harnesses: &HashSet<HarnessId>,
     scan_stats: ScanStats,
     diagnostics: Vec<String>,
@@ -84,49 +87,111 @@ pub fn build_snapshot(
 
 /// Deterministic snapshot builder parameterized by a `chrono::TimeZone` for reproducible tests.
 pub fn build_snapshot_with_tz<Tz: TimeZone>(
-    raw_requests: Vec<RawRequestRecord>,
-    mut sessions: HashMap<String, SessionMetadata>,
+    raw_requests: Vec<Arc<RawRequestRecord>>,
+    mut sessions: HashMap<Arc<str>, SessionMetadata>,
     detected_harnesses: &HashSet<HarnessId>,
     scan_stats: ScanStats,
     diagnostics: Vec<String>,
     tz: &Tz,
 ) -> AnalyticsSnapshot {
+    let mut local_pool = StringPool::new();
     // Disambiguate project labels across all sessions so shared basenames display `parent/name`.
-    disambiguate_session_project_labels(&mut sessions);
+    disambiguate_session_project_labels_with_pool(&mut sessions, &mut local_pool);
+
+    struct MemoizedModel {
+        canonical_model: Arc<str>,
+        family: Arc<str>,
+        effort: Option<Arc<str>>,
+        pricing_rate: Option<ModelPricingRate>,
+    }
+
+    type ModelMemoKey = (Arc<str>, Option<u32>);
+    type RoutingMemoKey = (Arc<str>, Option<u32>, Option<Arc<str>>);
+
+    let unlinked_project = local_pool.intern("未关联项目");
+    let mut model_memo: HashMap<ModelMemoKey, MemoizedModel> = HashMap::new();
+    let mut routing_memo: HashMap<RoutingMemoKey, RoutingStatus> = HashMap::new();
+    let mut fallback_title_memo: HashMap<Arc<str>, Arc<str>> = HashMap::new();
 
     let mut requests: Vec<RequestRecord> = Vec::with_capacity(raw_requests.len());
     for mut raw in raw_requests {
-        // Re-resolve cached `"Model #<enum>"` placeholders when `resolve_model_enum` now knows the enum,
-        // and re-canonicalize legacy cached model strings (e.g., `"Gemini 4 Argon ..."` / `"(Extra High)"`).
-        if raw.requested_model.starts_with("Model #") {
-            let enum_id = raw.model_enum.or_else(|| {
-                raw.requested_model
-                    .strip_prefix("Model #")
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-            });
-            if let Some(resolved) = enum_id.and_then(resolve_model_enum) {
-                raw.requested_model = canonicalize_model_string(resolved);
+        // Memoize canonical model resolution, `(family, effort)` parsing, and pricing rate lookup.
+        let model_key = (Arc::clone(&raw.requested_model), raw.model_enum);
+        let memo = model_memo.entry(model_key).or_insert_with(|| {
+            let canonical = resolve_canonical_requested_model(&raw.requested_model, raw.model_enum);
+            let canonical_model = if raw.requested_model.as_ref() == canonical.as_str() {
+                local_pool.intern(&raw.requested_model)
+            } else {
+                local_pool.intern(&canonical)
+            };
+            let model_id = parse_model_identity(&canonical_model);
+            let family = local_pool.intern(&model_id.family);
+            let effort = model_id.effort.as_deref().map(|e| local_pool.intern(e));
+            let pricing_rate = lookup_pricing_by_family(&family);
+            MemoizedModel {
+                canonical_model,
+                family,
+                effort,
+                pricing_rate,
             }
-        } else if !raw.requested_model.trim().is_empty() {
-            raw.requested_model = canonicalize_model_string(&raw.requested_model);
+        });
+
+        // Copy-on-write ONLY when an unnormalized model string differs from its canonical form,
+        // preserving 100% `Arc::ptr_eq` sharing between DiskIndexCache and AnalyticsSnapshot.
+        if raw.requested_model.as_ref() != memo.canonical_model.as_ref() {
+            Arc::make_mut(&mut raw).requested_model = Arc::clone(&memo.canonical_model);
         }
 
+        let model_family = Arc::clone(&memo.family);
+        let model_effort = memo.effort.clone();
+        let cost = memo
+            .pricing_rate
+            .map(|rate| estimate_cost_with_rate(rate, &raw.tokens));
+
+        let routing_key = (
+            Arc::clone(&memo.canonical_model),
+            raw.model_enum,
+            raw.response_model.clone(),
+        );
+        let routing_status = *routing_memo.entry(routing_key).or_insert_with(|| {
+            classify_routing_with_enum(
+                &raw.requested_model,
+                raw.model_enum,
+                raw.response_model.as_deref(),
+            )
+        });
+
         let session = sessions.get(&raw.conversation_id);
-        let session_title = session
-            .and_then(|s| s.title.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| short_conv_fallback(&raw.conversation_id));
+        let session_title: Arc<str> = session
+            .and_then(|s| s.title.as_ref())
+            .and_then(|t| {
+                let trimmed = t.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() == t.len() {
+                    Some(Arc::clone(t))
+                } else {
+                    Some(local_pool.intern(trimmed))
+                }
+            })
+            .unwrap_or_else(|| {
+                if let Some(existing) = fallback_title_memo.get(raw.conversation_id.as_ref()) {
+                    Arc::clone(existing)
+                } else {
+                    let fb = local_pool.intern(&short_conv_fallback(&raw.conversation_id));
+                    fallback_title_memo.insert(Arc::clone(&raw.conversation_id), Arc::clone(&fb));
+                    fb
+                }
+            });
 
         let workspace_path = session.and_then(|s| s.workspace_path.clone());
         let project_label = session
-            .and_then(|s| s.project_label.clone())
+            .and_then(|s| s.project_label.as_ref())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "未关联项目".to_string());
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&unlinked_project));
         let git_branch = session.and_then(|s| s.git_branch.clone());
 
-        let model_id = parse_model_identity(&raw.requested_model);
         let dt = tz
             .timestamp_millis_opt(raw.timestamp_ms)
             .single()
@@ -136,12 +201,6 @@ pub fn build_snapshot_with_tz<Tz: TimeZone>(
 
         let cache_hit_rate = compute_cache_hit_rate(&raw.tokens);
         let speed = compute_request_speed(&raw.tokens, &raw.timing);
-        let routing_status = classify_routing_with_enum(
-            &raw.requested_model,
-            raw.model_enum,
-            raw.response_model.as_deref(),
-        );
-        let cost = estimate_cost(&raw.requested_model, &raw.tokens);
 
         requests.push(RequestRecord {
             id: 0,
@@ -150,8 +209,8 @@ pub fn build_snapshot_with_tz<Tz: TimeZone>(
             workspace_path,
             project_label,
             git_branch,
-            model_family: model_id.family,
-            model_effort: model_id.effort,
+            model_family,
+            model_effort,
             local_date,
             local_hour,
             cache_hit_rate,
@@ -184,10 +243,10 @@ pub fn build_snapshot_with_tz<Tz: TimeZone>(
     // Build per-harness summaries
     let mut per_harness_reqs: HashMap<HarnessId, usize> = HashMap::new();
     let mut per_harness_tokens: HashMap<HarnessId, u64> = HashMap::new();
-    let mut per_harness_sessions: HashMap<HarnessId, HashSet<String>> = HashMap::new();
+    let mut per_harness_sessions: HashMap<HarnessId, HashSet<&str>> = HashMap::new();
     let mut per_harness_sub: HashMap<HarnessId, BTreeMap<SubSource, usize>> = HashMap::new();
-    let mut model_set: HashSet<String> = HashSet::new();
-    let mut project_set: HashSet<String> = HashSet::new();
+    let mut model_set: HashSet<&str> = HashSet::new();
+    let mut project_set: HashSet<&str> = HashSet::new();
 
     for req in &requests {
         *per_harness_reqs.entry(req.raw.harness).or_default() += 1;
@@ -195,14 +254,14 @@ pub fn build_snapshot_with_tz<Tz: TimeZone>(
         per_harness_sessions
             .entry(req.raw.harness)
             .or_default()
-            .insert(req.raw.conversation_id.clone());
+            .insert(req.raw.conversation_id.as_ref());
         *per_harness_sub
             .entry(req.raw.harness)
             .or_default()
             .entry(req.raw.sub_source)
             .or_default() += 1;
-        model_set.insert(req.raw.requested_model.clone());
-        project_set.insert(req.project_label.clone());
+        model_set.insert(req.raw.requested_model.as_ref());
+        project_set.insert(req.project_label.as_ref());
     }
 
     let mut harness_summaries = Vec::new();
@@ -224,9 +283,10 @@ pub fn build_snapshot_with_tz<Tz: TimeZone>(
         }
     }
 
-    let mut available_models: Vec<String> = model_set.into_iter().collect();
+    let mut available_models: Vec<String> = model_set.into_iter().map(ToOwned::to_owned).collect();
     available_models.sort();
-    let mut available_projects: Vec<String> = project_set.into_iter().collect();
+    let mut available_projects: Vec<String> =
+        project_set.into_iter().map(ToOwned::to_owned).collect();
     available_projects.sort();
 
     AnalyticsSnapshot {
@@ -253,7 +313,15 @@ fn short_conv_fallback(conv_id: &str) -> String {
 }
 
 /// Computes disambiguated `parent/name` labels for workspace paths so projects with identical basenames stay distinct.
-pub fn disambiguate_session_project_labels(sessions: &mut HashMap<String, SessionMetadata>) {
+pub fn disambiguate_session_project_labels(sessions: &mut HashMap<Arc<str>, SessionMetadata>) {
+    let mut label_pool = StringPool::new();
+    disambiguate_session_project_labels_with_pool(sessions, &mut label_pool);
+}
+
+fn disambiguate_session_project_labels_with_pool(
+    sessions: &mut HashMap<Arc<str>, SessionMetadata>,
+    label_pool: &mut StringPool,
+) {
     let mut basename_to_paths: HashMap<String, HashSet<String>> = HashMap::new();
     for meta in sessions.values() {
         if let Some(ws) = meta.workspace_path.as_deref()
@@ -270,19 +338,20 @@ pub fn disambiguate_session_project_labels(sessions: &mut HashMap<String, Sessio
         if let Some(existing) = meta.project_label.as_deref()
             && !existing.is_empty()
         {
+            label_pool.intern_opt_arc(&mut meta.project_label);
             continue;
         }
         if let Some(ws) = meta.workspace_path.as_deref() {
             let label = format_disambiguated_project_label(ws, &basename_to_paths);
             if !label.is_empty() {
-                meta.project_label = Some(label);
+                meta.project_label = Some(label_pool.intern(&label));
                 continue;
             }
         }
         if let Some(repo) = meta.repo_name.as_deref()
             && !repo.trim().is_empty()
         {
-            meta.project_label = Some(repo.trim().to_string());
+            meta.project_label = Some(label_pool.intern(repo.trim()));
         }
     }
 }
@@ -538,7 +607,7 @@ pub struct OverviewAggregates {
 #[derive(Debug, Clone, Default)]
 pub struct ViewSlice {
     pub filtered_indices: Vec<u32>,
-    pub overview: OverviewAggregates,
+    pub overview: Arc<OverviewAggregates>,
     /// True if matching records exist outside the active `time_range` (enables Empty State 3 CTA).
     pub has_records_outside_time_range: bool,
 }
@@ -554,7 +623,7 @@ impl ViewSlice {
             snapshot
                 .requests
                 .get(idx as usize)
-                .is_some_and(|r| r.raw.event_id == event_id)
+                .is_some_and(|r| r.raw.event_id.as_ref() == event_id)
         })
     }
 }
@@ -575,23 +644,22 @@ pub fn evaluate_view_slice_with_tz<Tz: TimeZone>(
     sort: &SortState,
     now: &DateTime<Tz>,
 ) -> ViewSlice {
+    let prepared = filter.prepare();
     let mut filtered_indices: Vec<u32> = Vec::new();
+    let mut heatmap_records: Vec<&RequestRecord> = Vec::new();
     let mut has_records_outside_time_range = false;
 
+    // Single pass: evaluate non-time filters once for both heatmap (371-day window) and active slice.
     for req in &snapshot.requests {
-        if filter.matches(req, now) {
-            filtered_indices.push(req.id);
-        } else if filter.matches_without_time(req, now) {
-            has_records_outside_time_range = true;
+        if prepared.matches_without_time(req) {
+            heatmap_records.push(req);
+            if prepared.matches_time(req, now) {
+                filtered_indices.push(req.id);
+            } else {
+                has_records_outside_time_range = true;
+            }
         }
     }
-
-    // Heatmap reflects all non-time filters across the last 371 local days so users can click any historical day.
-    let heatmap_records: Vec<&RequestRecord> = snapshot
-        .requests
-        .iter()
-        .filter(|r| filter.matches_without_time(r, now))
-        .collect();
 
     // Sort table rows according to active SortState
     filtered_indices.sort_by(|&a, &b| {
@@ -606,7 +674,12 @@ pub fn evaluate_view_slice_with_tz<Tz: TimeZone>(
         .map(|&idx| &snapshot.requests[idx as usize])
         .collect();
 
-    let overview = compute_overview_aggregates(&matched_refs, &heatmap_records, filter, now);
+    let overview = Arc::new(compute_overview_aggregates(
+        &matched_refs,
+        &heatmap_records,
+        filter,
+        now,
+    ));
 
     ViewSlice {
         filtered_indices,
@@ -1036,7 +1109,7 @@ fn build_model_health(
     let mut by_model: HashMap<&str, Vec<&RequestRecord>> = HashMap::new();
     for &r in records {
         by_model
-            .entry(r.raw.requested_model.as_str())
+            .entry(r.raw.requested_model.as_ref())
             .or_default()
             .push(r);
     }
@@ -1138,7 +1211,7 @@ fn build_model_shares(records: &[&RequestRecord], grand_tokens: u64) -> Vec<Mode
     let mut map: HashMap<&str, (usize, u64, f64, bool)> = HashMap::new();
     for &r in records {
         let entry = map
-            .entry(r.raw.requested_model.as_str())
+            .entry(r.raw.requested_model.as_ref())
             .or_insert((0, 0, 0.0, false));
         entry.0 += 1;
         entry.1 += r.raw.tokens.total_tokens();
@@ -1191,7 +1264,7 @@ fn build_project_usages(
 
     let mut map: HashMap<&str, Acc<'_>> = HashMap::new();
     for &r in records {
-        let acc = map.entry(r.project_label.as_str()).or_insert(Acc {
+        let acc = map.entry(r.project_label.as_ref()).or_insert(Acc {
             ws: r.workspace_path.as_deref(),
             requests: 0,
             tokens: 0,
@@ -1243,7 +1316,7 @@ fn build_model_breakdown(records: &[&RequestRecord]) -> Vec<ModelBreakdownRow> {
     let mut by_model: HashMap<&str, Vec<&RequestRecord>> = HashMap::new();
     for &r in records {
         by_model
-            .entry(r.raw.requested_model.as_str())
+            .entry(r.raw.requested_model.as_ref())
             .or_default()
             .push(r);
     }
@@ -1353,27 +1426,29 @@ mod tests {
         output: u64,
         thinking: u64,
     ) -> RawRequestRecord {
+        let ev: Arc<str> = Arc::from(event_id);
+        let conv: Arc<str> = Arc::from(conv_id);
         RawRequestRecord {
-            event_id: event_id.to_string(),
+            event_id: Arc::clone(&ev),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: conv_id.to_string(),
-            execution_id: Some("exec-1".to_string()),
-            provider_request_id: Some(event_id.to_string()),
-            provider_response_id: Some(event_id.to_string()),
+            conversation_id: Arc::clone(&conv),
+            execution_id: Some(Arc::from("exec-1")),
+            provider_request_id: Some(ev),
+            provider_response_id: Some(Box::from(event_id)),
             gen_index: 0,
             timestamp_ms: ts_ms,
             scope: RequestScope::Primary,
             subagent_type: None,
-            cascade_id: Some(conv_id.to_string()),
+            cascade_id: Some(conv),
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: model.to_string(),
+            requested_model: Arc::from(model),
             model_enum: None,
-            response_model: resp_model.map(ToOwned::to_owned),
+            response_model: resp_model.map(Arc::from),
             response_model_full: None,
-            api_provider: Some("google".to_string()),
+            api_provider: Some(Arc::from("google")),
             service_tier: None,
             tokens: NormalizedTokenUsage::from_raw(
                 uncached,
@@ -1395,7 +1470,7 @@ mod tests {
             error: None,
             retry_errors: Vec::new(),
             step_indices: vec![1, 2],
-            source_path: "C:/data/conv.db".to_string(),
+            source_path: Arc::from("C:/data/conv.db"),
             from_fallback: false,
         }
     }
@@ -1415,26 +1490,26 @@ mod tests {
 
         let mut sessions = HashMap::new();
         sessions.insert(
-            "conv-a".to_string(),
+            Arc::from("conv-a"),
             SessionMetadata {
-                conversation_id: "conv-a".to_string(),
-                title: Some("Backend API".to_string()),
-                workspace_path: Some(r"E:\work\api".to_string()),
+                conversation_id: Arc::from("conv-a"),
+                title: Some(Arc::from("Backend API")),
+                workspace_path: Some(Arc::from(r"E:\work\api")),
                 ..Default::default()
             },
         );
         sessions.insert(
-            "conv-b".to_string(),
+            Arc::from("conv-b"),
             SessionMetadata {
-                conversation_id: "conv-b".to_string(),
-                title: Some("Personal API".to_string()),
-                workspace_path: Some(r"D:\personal\api".to_string()),
+                conversation_id: Arc::from("conv-b"),
+                title: Some(Arc::from("Personal API")),
+                workspace_path: Some(Arc::from(r"D:\personal\api")),
                 ..Default::default()
             },
         );
 
         let raws = vec![
-            sample_raw(
+            Arc::new(sample_raw(
                 "r1",
                 "conv-a",
                 t1,
@@ -1444,8 +1519,8 @@ mod tests {
                 9000,
                 800,
                 500,
-            ),
-            sample_raw(
+            )),
+            Arc::new(sample_raw(
                 "r2",
                 "conv-b",
                 t2,
@@ -1455,7 +1530,7 @@ mod tests {
                 8000,
                 600,
                 300,
-            ),
+            )),
         ];
 
         let mut detected = HashSet::new();
@@ -1464,8 +1539,8 @@ mod tests {
         let snap =
             build_snapshot_with_tz(raws, sessions, &detected, ScanStats::default(), vec![], &tz);
         assert_eq!(snap.requests.len(), 2);
-        assert_eq!(snap.requests[0].project_label, "work/api");
-        assert_eq!(snap.requests[1].project_label, "personal/api");
+        assert_eq!(snap.requests[0].project_label.as_ref(), "work/api");
+        assert_eq!(snap.requests[1].project_label.as_ref(), "personal/api");
 
         let filter = FilterState {
             time_range: TimeRangePreset::Today,
@@ -1556,7 +1631,7 @@ mod tests {
         let mut detected = HashSet::new();
         detected.insert(HarnessId::GoogleAntigravity);
         let snap = build_snapshot_with_tz(
-            vec![r1, r2, r3],
+            vec![Arc::new(r1), Arc::new(r2), Arc::new(r3)],
             HashMap::new(),
             &detected,
             ScanStats::default(),
@@ -1565,7 +1640,7 @@ mod tests {
         );
 
         assert_eq!(
-            snap.requests[0].raw.requested_model,
+            snap.requests[0].raw.requested_model.as_ref(),
             "Gemini Hydrogen (Orchestrator)"
         );
         assert_eq!(
@@ -1573,15 +1648,18 @@ mod tests {
             crate::model::RoutingStatus::Matched
         );
 
-        assert_eq!(snap.requests[1].raw.requested_model, "Gemini Argon (High)");
-        assert_eq!(snap.requests[1].model_family, "Gemini Argon");
+        assert_eq!(
+            snap.requests[1].raw.requested_model.as_ref(),
+            "Gemini Argon (High)"
+        );
+        assert_eq!(snap.requests[1].model_family.as_ref(), "Gemini Argon");
         assert_eq!(
             snap.requests[1].routing_status,
             crate::model::RoutingStatus::Matched
         );
         assert!(snap.requests[1].estimated_cost_usd.is_some());
 
-        assert_eq!(snap.requests[2].raw.requested_model, "Model #9999");
+        assert_eq!(snap.requests[2].raw.requested_model.as_ref(), "Model #9999");
         assert_eq!(
             snap.requests[2].routing_status,
             crate::model::RoutingStatus::Variant
@@ -1623,7 +1701,7 @@ mod tests {
         );
         r_err_retry.status = RequestStatus::Error;
         r_err_retry.retries = 2;
-        r_err_retry.error = Some("503 Service Unavailable".to_string());
+        r_err_retry.error = Some(Box::from("503 Service Unavailable"));
 
         // 3. Successful retried request in mid-day slice -> Degraded slice with 100% success rate
         let mut r_retry_ok = sample_raw(
@@ -1660,7 +1738,12 @@ mod tests {
         let mut detected = HashSet::new();
         detected.insert(HarnessId::GoogleAntigravity);
         let snap = build_snapshot_with_tz(
-            vec![r_ok, r_err_retry, r_retry_ok, r_tail],
+            vec![
+                Arc::new(r_ok),
+                Arc::new(r_err_retry),
+                Arc::new(r_retry_ok),
+                Arc::new(r_tail),
+            ],
             HashMap::new(),
             &detected,
             ScanStats::default(),
@@ -1773,5 +1856,108 @@ mod tests {
         assert_eq!(deg_detail.error_count, 0);
         assert_eq!(deg_detail.retry_count, 1);
         assert!((deg_detail.success_rate().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn snapshot_preserves_arc_ptr_eq_for_canonical_records_and_memoizes_cost_and_routing() {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let t1 = tz
+            .with_ymd_and_hms(2026, 6, 15, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        // Already canonical record should NEVER trigger Arc::make_mut copy-on-write
+        let r_canon_1 = Arc::new(sample_raw(
+            "ev-c1",
+            "conv-c",
+            t1,
+            "Gemini Neon (XHigh)",
+            Some("gemini-4-neon-control"),
+            2_000,
+            18_000,
+            600,
+            200,
+        ));
+        let r_canon_2 = Arc::new(sample_raw(
+            "ev-c2",
+            "conv-c",
+            t1 + 5_000,
+            "Gemini Neon (XHigh)",
+            Some("gemini-4-neon-control"),
+            3_000,
+            22_000,
+            800,
+            300,
+        ));
+        // Unnormalized placeholder triggers copy-on-write ONLY for this record
+        let mut r_unnorm_inner = sample_raw(
+            "ev-u1",
+            "conv-c",
+            t1 + 10_000,
+            "Model #1417",
+            Some("gemini-4-argon"),
+            1_000,
+            5_000,
+            400,
+            100,
+        );
+        r_unnorm_inner.model_enum = Some(1417);
+        let r_unnorm = Arc::new(r_unnorm_inner);
+
+        let snap = build_snapshot_with_tz(
+            vec![
+                Arc::clone(&r_canon_1),
+                Arc::clone(&r_canon_2),
+                Arc::clone(&r_unnorm),
+            ],
+            HashMap::new(),
+            &HashSet::new(),
+            ScanStats::default(),
+            vec![],
+            &tz,
+        );
+
+        // Zero-copy pointer equality preserved for canonical records!
+        assert!(Arc::ptr_eq(&snap.requests[0].raw, &r_canon_1));
+        assert!(Arc::ptr_eq(&snap.requests[1].raw, &r_canon_2));
+        // Copy-on-write re-resolved unnormalized placeholder without mutating original Arc!
+        assert!(!Arc::ptr_eq(&snap.requests[2].raw, &r_unnorm));
+        assert_eq!(r_unnorm.requested_model.as_ref(), "Model #1417");
+        assert_eq!(
+            snap.requests[2].raw.requested_model.as_ref(),
+            "Gemini Argon (High)"
+        );
+
+        // Memoized family & effort share Arc pointers across requests
+        assert!(Arc::ptr_eq(
+            &snap.requests[0].model_family,
+            &snap.requests[1].model_family
+        ));
+        assert!(Arc::ptr_eq(
+            snap.requests[0].model_effort.as_ref().unwrap(),
+            snap.requests[1].model_effort.as_ref().unwrap()
+        ));
+
+        // Bit-identical cost & routing parity against direct unmemoized functions
+        for req in &snap.requests {
+            let direct_cost =
+                crate::pricing::estimate_cost(&req.raw.requested_model, &req.raw.tokens);
+            assert_eq!(
+                req.estimated_cost_usd.map(f64::to_bits),
+                direct_cost.map(|c| c.total_cost_usd.to_bits())
+            );
+            assert_eq!(
+                req.estimated_cache_savings_usd.map(f64::to_bits),
+                direct_cost.map(|c| c.cache_savings_usd.to_bits())
+            );
+            assert_eq!(
+                req.routing_status,
+                classify_routing_with_enum(
+                    &req.raw.requested_model,
+                    req.raw.model_enum,
+                    req.raw.response_model.as_deref()
+                )
+            );
+        }
     }
 }

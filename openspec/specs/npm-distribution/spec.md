@@ -11,7 +11,7 @@ The system SHALL distribute Token Trace through one primary package (`@token-tra
 
 #### Scenario: All seven manifests declare synced versions, public access, and provenance repository metadata
 - **WHEN** the seven `npm/*/package.json` manifests are inspected or staged for packaging
-- **THEN** every manifest declares `"version"` identical to `[workspace.package].version` in `Cargo.toml` (`"0.5.0"`), `"license": "Apache-2.0"`, `"repository": { "type": "git", "url": "git+https://github.com/wakefun/token-trace.git" }`, `"publishConfig": { "access": "public" }`, and an explicit `"files"` whitelist
+- **THEN** every manifest declares `"version"` identical to `[workspace.package].version` in `Cargo.toml` (`"0.6.0"`), `"license": "Apache-2.0"`, `"repository": { "type": "git", "url": "git+https://github.com/wakefun/token-trace.git" }`, `"publishConfig": { "access": "public" }`, and an explicit `"files"` whitelist
 
 #### Scenario: Primary package locks exact platform optionalDependencies and single CLI bin entry
 - **WHEN** `@token-trace/app`'s `package.json` is inspected
@@ -98,12 +98,12 @@ The `@token-trace/app` `scripts/postinstall.js` hook SHALL invoke `<bundled_bin>
 - **THEN** it prints at most a concise non-blocking hint suggesting `token-trace --install` and exits with status code `0`
 
 ### Requirement: Hermetic offline Node testability and synced npm release documentation
-The npm launcher, `postinstall` hook, and staging/verification scripts SHALL support explicit path and environment overrides so automated `node --test` suites and `npm pack` checks execute strictly offline inside temporary directories, and `README.md` SHALL document npm as the primary installation channel with workspace and all seven `npm/*/package.json` manifests synchronized to the active release SemVer (`0.5.0` / `v0.5.0`).
+The npm launcher, `postinstall` hook, and staging/verification scripts SHALL support explicit path and environment overrides so automated `node --test` suites and `npm pack` checks execute strictly offline inside temporary directories, and `README.md` SHALL document npm as the primary installation channel with workspace and all seven `npm/*/package.json` manifests synchronized to the active release SemVer (`0.6.0` / `v0.6.0`).
 
 #### Scenario: Automated Node test suite validates launcher, postinstall, and packed tarballs offline in temp directories
 - **WHEN** `node --test` runs locally or in CI
 - **THEN** it verifies `_npx` zero-side-effect passthrough, `node_modules > desktop` silent upgrade, `desktop > node_modules` forwarding, `postinstall.js` guards and fail-open exit `0`, and offline 7-package staging plus `npm pack` `.tgz` validation strictly inside temporary directories with zero network calls and zero host desktop mutations
 
 #### Scenario: README documents npm primary workflows alongside GitHub Releases fallback and synced workspace release version
-- **WHEN** user documentation and workspace versions are prepared for release `v0.5.0`
-- **THEN** `README.md` presents `npx @token-trace/app@latest --install`, `npx @token-trace/app`, `npm i -g @token-trace/app`, `--uninstall`, `TOKEN_TRACE_NO_DESKTOP=1`, and in-app auto-update ahead of GitHub Releases offline archives, and `[workspace.package].version`, `Cargo.lock`, and all seven `npm/*/package.json` manifests report version `0.5.0`
+- **WHEN** user documentation and workspace versions are prepared for release `v0.6.0`
+- **THEN** `README.md` presents `npx @token-trace/app@latest --install`, `npx @token-trace/app`, `npm i -g @token-trace/app`, `--uninstall`, `TOKEN_TRACE_NO_DESKTOP=1`, and in-app auto-update ahead of GitHub Releases offline archives, and `[workspace.package].version`, `Cargo.lock`, and all seven `npm/*/package.json` manifests report version `0.6.0`

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use token_trace_core::{ContextCategoryUsage, ContextWindowUsage, NormalizedTokenUsage};
 
@@ -315,11 +316,11 @@ fn decode_context_category(bytes: &[u8], depth: usize) -> Option<ContextCategory
         }
     }
 
-    if label.is_empty() && tokens == 0 && children.is_empty() {
+    if tokens == 0 && children.is_empty() {
         None
     } else {
         Some(ContextCategoryUsage {
-            label,
+            label: Arc::from(label),
             tokens,
             children,
         })
@@ -727,6 +728,64 @@ mod tests {
         let cw_out = dec.context_window.unwrap();
         assert_eq!(cw_out.used_tokens, 13_700);
         assert_eq!(cw_out.max_tokens, 1_000_000);
-        assert_eq!(cw_out.categories[0].label, "System Prompt");
+        assert_eq!(cw_out.categories[0].label.as_ref(), "System Prompt");
+    }
+
+    #[test]
+    fn context_window_prunes_zero_token_empty_leaves_while_preserving_positive_descendants() {
+        // 1. Direct zero-token leaf -> pruned
+        let mut zero_leaf = Vec::new();
+        encode::push_string_field(&mut zero_leaf, 1, "Unused MCP Tools");
+        encode::push_varint_field(&mut zero_leaf, 4, 0);
+
+        // 2. Zero-token parent with ONLY zero-token children -> pruned bottom-up
+        let mut zero_grandchild = Vec::new();
+        encode::push_string_field(&mut zero_grandchild, 1, "Empty Sub");
+        encode::push_varint_field(&mut zero_grandchild, 4, 0);
+        let mut zero_parent_all_empty = Vec::new();
+        encode::push_string_field(&mut zero_parent_all_empty, 1, "Empty Container");
+        encode::push_varint_field(&mut zero_parent_all_empty, 4, 0);
+        encode::push_bytes_field(&mut zero_parent_all_empty, 5, &zero_grandchild);
+
+        // 3. Zero-token parent with one zero child + one positive child -> parent preserved with only positive child
+        let mut pos_child = Vec::new();
+        encode::push_string_field(&mut pos_child, 1, "Active File");
+        encode::push_varint_field(&mut pos_child, 4, 3_200);
+        let mut parent_with_pos = Vec::new();
+        encode::push_string_field(&mut parent_with_pos, 1, "Workspace Context");
+        encode::push_varint_field(&mut parent_with_pos, 4, 0);
+        encode::push_bytes_field(&mut parent_with_pos, 5, &zero_grandchild);
+        encode::push_bytes_field(&mut parent_with_pos, 5, &pos_child);
+
+        // 4. Positive top-level category -> preserved in order
+        let mut pos_top = Vec::new();
+        encode::push_string_field(&mut pos_top, 1, "System Prompt");
+        encode::push_varint_field(&mut pos_top, 4, 1_500);
+
+        let mut cat_wrap = Vec::new();
+        encode::push_bytes_field(&mut cat_wrap, 1, &zero_leaf);
+        encode::push_bytes_field(&mut cat_wrap, 1, &zero_parent_all_empty);
+        encode::push_bytes_field(&mut cat_wrap, 1, &parent_with_pos);
+        encode::push_bytes_field(&mut cat_wrap, 1, &pos_top);
+
+        let mut cw = Vec::new();
+        encode::push_varint_field(&mut cw, 1, 4_700);
+        encode::push_bytes_field(&mut cw, 3, &cat_wrap);
+        encode::push_varint_field(&mut cw, 4, 200_000);
+
+        let decoded = decode_context_window(&cw, 0).expect("context window");
+        assert_eq!(decoded.used_tokens, 4_700);
+        assert_eq!(decoded.max_tokens, 200_000);
+        assert_eq!(decoded.categories.len(), 2);
+        assert_eq!(decoded.categories[0].label.as_ref(), "Workspace Context");
+        assert_eq!(decoded.categories[0].tokens, 0);
+        assert_eq!(decoded.categories[0].children.len(), 1);
+        assert_eq!(
+            decoded.categories[0].children[0].label.as_ref(),
+            "Active File"
+        );
+        assert_eq!(decoded.categories[0].children[0].tokens, 3_200);
+        assert_eq!(decoded.categories[1].label.as_ref(), "System Prompt");
+        assert_eq!(decoded.categories[1].tokens, 1_500);
     }
 }

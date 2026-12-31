@@ -31,19 +31,19 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
     let mut do_open_update_dialog = false;
     let mut close_sheet = false;
 
-    let custom_paths = app.settings.custom_scan_paths.clone();
-    let stats = app.snapshot.scan_stats.clone();
-    let settings_file_display = app.settings_path.display().to_string();
-    let update_state = app.update_state.clone();
-    let is_update_busy = update_state.is_busy();
-    let available_release = update_state.available_release().cloned();
-
     ui.sheet("settings")
         .title("设置与数据源")
         .description("配置界面外观、请求列表布局、软件更新、自定义扫描目录与本地增量索引缓存")
         .side(Side::Right)
         .size(480)
         .children(|ui| {
+            let custom_paths = &app.settings.custom_scan_paths;
+            let stats = &app.snapshot.scan_stats;
+            let settings_file_display = app.settings_path.display().to_string();
+            let update_state = &app.update_state;
+            let is_update_busy = update_state.is_busy();
+            let available_release = update_state.available_release();
+
             ui.scroll().fill().scrollbar_gutter().gap(14).children(|ui| {
                 // Section 1: Display, Table Density & Layout Preferences
                 ui.telemetry_surface(palette)
@@ -199,7 +199,7 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                 .muted();
                         });
 
-                        let (status_text, status_color) = match &update_state {
+                        let (status_text, status_color) = match update_state {
                             UpdateUiState::Idle => ("未检查".to_string(), palette.text_muted),
                             UpdateUiState::Checking => ("检查中…".to_string(), palette.accent),
                             UpdateUiState::UpToDate => ("已是最新版本".to_string(), palette.success),
@@ -259,7 +259,7 @@ pub fn render_settings_sheet(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                 {
                                     do_manual_update_check = true;
                                 }
-                                if let Some(ref rel) = available_release
+                                if let Some(rel) = available_release
                                     && ui
                                         .button(format!("更新至 v{}", rel.version))
                                         .primary()

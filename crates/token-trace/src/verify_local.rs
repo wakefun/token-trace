@@ -133,7 +133,7 @@ pub fn run_verify_local(reset_cache: bool, json_mode: bool) -> Result<(), String
     for r in &snapshot.requests {
         if r.raw.requested_model.starts_with("Model #") {
             *unknown_enum_models
-                .entry(r.raw.requested_model.clone())
+                .entry(r.raw.requested_model.to_string())
                 .or_default() += 1;
         }
     }

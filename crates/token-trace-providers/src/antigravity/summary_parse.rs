@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rusqlite::Connection;
 use token_trace_core::{HarnessId, SessionMetadata};
@@ -32,6 +33,8 @@ pub fn parse_summaries_proto(source: &DiscoveredSource) -> SourceParseOutput {
             return out;
         }
     };
+
+    let source_path_arc: Arc<str> = Arc::from(source.canonical_path.as_str());
 
     for f in iter_fields(&bytes, 0) {
         if f.field_number != 1 {
@@ -91,14 +94,14 @@ pub fn parse_summaries_proto(source: &DiscoveredSource) -> SourceParseOutput {
         }
 
         out.sessions.push(SessionMetadata {
-            conversation_id: cid,
+            conversation_id: Arc::from(cid),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(source.sub_source),
-            title,
-            workspace_path,
+            title: title.map(Arc::from),
+            workspace_path: workspace_path.map(Arc::from),
             created_at_ms: created_ms,
             updated_at_ms: updated_ms,
-            source_path: source.canonical_path.clone(),
+            source_path: Arc::clone(&source_path_arc),
             ..Default::default()
         });
     }
@@ -139,6 +142,7 @@ fn extract_summaries_db_rows(
 ) -> Result<SourceParseOutput, rusqlite::Error> {
     let mut out = SourceParseOutput::default();
     let mut parent_raw_summaries: HashMap<String, Vec<u8>> = HashMap::new();
+    let source_path_arc: Arc<str> = Arc::from(source.canonical_path.as_str());
 
     // 1. Optional `conversation_parents` table (present in some Antigravity builds)
     if table_exists(conn, "conversation_parents") {
@@ -303,14 +307,14 @@ fn extract_summaries_db_rows(
                     }
 
                     out.sessions.push(SessionMetadata {
-                        conversation_id: cid,
+                        conversation_id: Arc::from(cid),
                         harness: Some(HarnessId::GoogleAntigravity),
                         sub_source: Some(source.sub_source),
-                        title: resolved_title,
-                        workspace_path,
-                        parent_conversation_id: parent_clean,
-                        subagent_type: agent_clean,
-                        source_path: source.canonical_path.clone(),
+                        title: resolved_title.map(Arc::from),
+                        workspace_path: workspace_path.map(Arc::from),
+                        parent_conversation_id: parent_clean.map(Arc::from),
+                        subagent_type: agent_clean.map(Arc::from),
+                        source_path: Arc::clone(&source_path_arc),
                         ..Default::default()
                     });
                 }
@@ -498,11 +502,11 @@ pub fn parse_annotation_pbtxt(source: &DiscoveredSource) -> SourceParseOutput {
 
     if title.is_some() {
         out.sessions.push(SessionMetadata {
-            conversation_id: conv_id,
+            conversation_id: Arc::from(conv_id),
             harness: Some(HarnessId::GoogleAntigravity),
             sub_source: Some(source.sub_source),
-            title,
-            source_path: source.canonical_path.clone(),
+            title: title.map(Arc::from),
+            source_path: Arc::from(source.canonical_path.as_str()),
             ..Default::default()
         });
     }

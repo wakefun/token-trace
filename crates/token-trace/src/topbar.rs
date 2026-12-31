@@ -392,19 +392,9 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
     let mut selected_model = app.filter.model.clone().unwrap_or_default();
     let mut selected_project = app.filter.project.clone().unwrap_or_default();
 
-    let mut model_options: Vec<(String, String)> =
-        Vec::with_capacity(app.snapshot.available_models.len() + 1);
-    model_options.push((String::new(), "全部模型".to_string()));
-    for m in &app.snapshot.available_models {
-        model_options.push((m.clone(), m.clone()));
-    }
-
-    let mut project_options: Vec<(String, String)> =
-        Vec::with_capacity(app.snapshot.available_projects.len() + 1);
-    project_options.push((String::new(), "全部项目".to_string()));
-    for p in &app.snapshot.available_projects {
-        project_options.push((p.clone(), p.clone()));
-    }
+    let model_options = &app.cached_model_options;
+    let project_options = &app.cached_project_options;
+    let filter = &mut app.filter;
 
     let scope_options: [(ScopeFilter, &str); 8] = [
         (ScopeFilter::All, "全部范围"),
@@ -417,7 +407,7 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
         (ScopeFilter::BufferedTail, "尾部刷出"),
     ];
 
-    let prev_search = app.filter.search_query.clone();
+    let prev_search = filter.search_query.clone();
     let focus_search_shortcut = ui.shortcut_pressed(Shortcut::command('f'));
     let mut filter_changed = false;
     let matched_count_label = format_compact_count(
@@ -459,8 +449,8 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
                                 }
                             });
                         if time_changed {
-                            app.filter.time_range = time_range;
-                            app.filter.time_slice = None;
+                            filter.time_range = time_range;
+                            filter.time_slice = None;
                             filter_changed = true;
                         }
 
@@ -471,40 +461,40 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
                             .w(scope_w)
                             .changed()
                         {
-                            app.filter.scope = scope;
+                            filter.scope = scope;
                             filter_changed = true;
                         }
 
                         // Model combobox
                         if ui
-                            .combobox(&mut selected_model, &model_options)
+                            .combobox(&mut selected_model, model_options)
                             .placeholder("筛选模型...")
                             .small()
                             .w(model_w)
                             .changed()
                         {
-                            app.filter.model =
+                            filter.model =
                                 (!selected_model.is_empty()).then_some(selected_model.clone());
-                            app.filter.response_model = None;
+                            filter.response_model = None;
                             filter_changed = true;
                         }
 
                         // Project / Workspace combobox
                         if ui
-                            .combobox(&mut selected_project, &project_options)
+                            .combobox(&mut selected_project, project_options)
                             .placeholder("筛选项目...")
                             .small()
                             .w(project_w)
                             .changed()
                         {
-                            app.filter.project =
+                            filter.project =
                                 (!selected_project.is_empty()).then_some(selected_project.clone());
                             filter_changed = true;
                         }
 
                         // Keyword search input
                         let search_resp = ui
-                            .text_input(&mut app.filter.search_query)
+                            .text_input(&mut filter.search_query)
                             .placeholder("搜索会话、模型、分支、错误... (Ctrl+F)")
                             .icon(IconName::Search)
                             .clearable()
@@ -517,11 +507,11 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
                         }
                         if search_resp.focused()
                             && ui.key_pressed(Key::Escape)
-                            && !app.filter.search_query.is_empty()
+                            && !filter.search_query.is_empty()
                         {
-                            app.filter.search_query.clear();
+                            filter.search_query.clear();
                         }
-                        if app.filter.search_query != prev_search {
+                        if filter.search_query != prev_search {
                             filter_changed = true;
                         }
                     });
@@ -539,8 +529,8 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
                             }
                         });
                     if time_changed {
-                        app.filter.time_range = time_range;
-                        app.filter.time_slice = None;
+                        filter.time_range = time_range;
+                        filter.time_slice = None;
                         filter_changed = true;
                     }
 
@@ -550,7 +540,7 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
                         .w(112)
                         .changed()
                     {
-                        app.filter.scope = scope;
+                        filter.scope = scope;
                         filter_changed = true;
                     }
 
@@ -560,32 +550,32 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
 
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     if ui
-                        .combobox(&mut selected_model, &model_options)
+                        .combobox(&mut selected_model, model_options)
                         .placeholder("筛选模型...")
                         .small()
                         .w(172)
                         .changed()
                     {
-                        app.filter.model =
+                        filter.model =
                             (!selected_model.is_empty()).then_some(selected_model.clone());
-                        app.filter.response_model = None;
+                        filter.response_model = None;
                         filter_changed = true;
                     }
 
                     if ui
-                        .combobox(&mut selected_project, &project_options)
+                        .combobox(&mut selected_project, project_options)
                         .placeholder("筛选项目...")
                         .small()
                         .w(164)
                         .changed()
                     {
-                        app.filter.project =
+                        filter.project =
                             (!selected_project.is_empty()).then_some(selected_project.clone());
                         filter_changed = true;
                     }
 
                     let search_resp = ui
-                        .text_input(&mut app.filter.search_query)
+                        .text_input(&mut filter.search_query)
                         .placeholder("搜索会话、模型、分支、错误... (Ctrl+F)")
                         .icon(IconName::Search)
                         .clearable()
@@ -598,101 +588,101 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
                     }
                     if search_resp.focused()
                         && ui.key_pressed(Key::Escape)
-                        && !app.filter.search_query.is_empty()
+                        && !filter.search_query.is_empty()
                     {
-                        app.filter.search_query.clear();
+                        filter.search_query.clear();
                     }
-                    if app.filter.search_query != prev_search {
+                    if filter.search_query != prev_search {
                         filter_changed = true;
                     }
                 });
             }
 
             // Cross-Filter Chips Row (only shown when non-default filters are active)
-            if app.filter.has_non_time_filters() {
+            if filter.has_non_time_filters() {
                 ui.flow().w_fill().gap(6).items_center().children(|ui| {
                     ui.text("当前筛选:").text_size(11.5).muted();
 
-                    if let Some(h) = app.filter.harness
+                    if let Some(h) = filter.harness
                         && ui
                             .badge(format!("Harness: {}", h.display_name()))
                             .primary()
                             .closable()
                             .closed()
                     {
-                        app.filter.harness = None;
-                        app.filter.sub_source = None;
+                        filter.harness = None;
+                        filter.sub_source = None;
                         filter_changed = true;
                     }
 
-                    if let Some(sub) = app.filter.sub_source
+                    if let Some(sub) = filter.sub_source
                         && ui
                             .badge(format!("子源: {}", sub.display_name()))
                             .primary()
                             .closable()
                             .closed()
                     {
-                        app.filter.sub_source = None;
+                        filter.sub_source = None;
                         filter_changed = true;
                     }
 
-                    if let Some(ref slice) = app.filter.time_slice.clone()
+                    if let Some(ref slice) = filter.time_slice.clone()
                         && ui
                             .badge(format!("时间切片: {}", slice.label))
                             .primary()
                             .closable()
                             .closed()
                     {
-                        app.filter.time_slice = None;
+                        filter.time_slice = None;
                         filter_changed = true;
                     }
 
-                    if app.filter.scope != ScopeFilter::All
+                    if filter.scope != ScopeFilter::All
                         && ui
-                            .badge(format!("范围: {}", app.filter.scope.label_zh()))
+                            .badge(format!("范围: {}", filter.scope.label_zh()))
                             .primary()
                             .closable()
                             .closed()
                     {
-                        app.filter.scope = ScopeFilter::All;
+                        filter.scope = ScopeFilter::All;
                         filter_changed = true;
                     }
 
-                    if let Some(ref model) = app.filter.model.clone()
+                    if let Some(ref model) = filter.model.clone()
                         && ui
                             .badge(format!("模型: {model}"))
                             .primary()
                             .closable()
                             .closed()
                     {
-                        app.filter.model = None;
-                        app.filter.response_model = None;
+                        filter.model = None;
+                        filter.response_model = None;
                         filter_changed = true;
                     }
 
-                    if let Some(ref resp_m) = app.filter.response_model.clone()
+                    if let Some(ref resp_m) = filter.response_model.clone()
                         && ui
                             .badge(format!("变体: ↳ {resp_m}"))
                             .primary()
                             .closable()
                             .closed()
                     {
-                        app.filter.response_model = None;
+                        filter.response_model = None;
                         filter_changed = true;
                     }
 
-                    if let Some(ref proj) = app.filter.project.clone()
+                    if let Some(ref proj) = filter.project.clone()
                         && ui
                             .badge(format!("项目: {proj}"))
                             .primary()
                             .closable()
                             .closed()
                     {
-                        app.filter.project = None;
+                        filter.project = None;
                         filter_changed = true;
                     }
 
-                    if let Some(ref conv) = app.filter.conversation_id.clone() {
+                    if let Some(ref conv) = filter.conversation_id.clone() {
                         let short = if conv.len() > 14 {
                             &conv[..14]
                         } else {
@@ -704,20 +694,20 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
                             .closable()
                             .closed()
                         {
-                            app.filter.conversation_id = None;
+                            filter.conversation_id = None;
                             filter_changed = true;
                         }
                     }
 
-                    if !app.filter.search_query.trim().is_empty() {
-                        let q = app.filter.search_query.trim().to_string();
+                    if !filter.search_query.trim().is_empty() {
+                        let q = filter.search_query.trim().to_string();
                         if ui
                             .badge(format!("关键词: {q}"))
                             .primary()
                             .closable()
                             .closed()
                         {
-                            app.filter.search_query.clear();
+                            filter.search_query.clear();
                             filter_changed = true;
                         }
                     }
@@ -729,7 +719,7 @@ pub fn render_filter_bar(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &Tok
                         .icon(IconName::RotateCcw)
                         .clicked()
                     {
-                        app.filter.reset_non_time_filters();
+                        filter.reset_non_time_filters();
                         filter_changed = true;
                     }
                 });

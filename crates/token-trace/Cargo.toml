@@ -21,6 +21,9 @@ token-trace-engine.workspace = true
 token-trace-providers.workspace = true
 ureq.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+mimalloc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",

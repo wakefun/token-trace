@@ -202,14 +202,15 @@ mod tests {
     };
     use crate::snapshot::{ScanStats, build_snapshot};
     use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
     #[test]
     fn csv_and_json_export_escape_quotes_and_preserve_raw_numbers() {
-        let raw = RawRequestRecord {
-            event_id: "ev-csv-1".to_string(),
+        let raw = Arc::new(RawRequestRecord {
+            event_id: Arc::from("ev-csv-1"),
             harness: HarnessId::GoogleAntigravity,
             sub_source: SubSource::Desktop,
-            conversation_id: "conv-1".to_string(),
+            conversation_id: Arc::from("conv-1"),
             execution_id: None,
             provider_request_id: None,
             provider_response_id: None,
@@ -221,9 +222,9 @@ mod tests {
             parent_cascade_id: None,
             root_cascade_id: None,
             fork_source_cascade_id: None,
-            requested_model: "Gemini Neon (XHigh)".to_string(),
+            requested_model: Arc::from("Gemini Neon (XHigh)"),
             model_enum: None,
-            response_model: Some("gemini-4-neon-control".to_string()),
+            response_model: Some(Arc::from("gemini-4-neon-control")),
             response_model_full: None,
             api_provider: None,
             service_tier: None,
@@ -236,12 +237,12 @@ mod tests {
             context_window: None,
             status: RequestStatus::Success,
             retries: 0,
-            error: Some("err, with \"quotes\"".to_string()),
+            error: Some(Box::from("err, with \"quotes\"")),
             retry_errors: vec![],
             step_indices: vec![],
-            source_path: r"C:\data\a.db".to_string(),
+            source_path: Arc::from(r"C:\data\a.db"),
             from_fallback: false,
-        };
+        });
         let snap = build_snapshot(
             vec![raw],
             HashMap::new(),

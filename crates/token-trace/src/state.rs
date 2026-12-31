@@ -92,6 +92,8 @@ pub struct TokenTraceApp {
 
     pub snapshot: Arc<AnalyticsSnapshot>,
     pub view: ViewSlice,
+    pub cached_model_options: Vec<(String, String)>,
+    pub cached_project_options: Vec<(String, String)>,
     pub has_received_snapshot: bool,
     pub slice_dirty: bool,
     pub pending_theme_sync: bool,
@@ -243,6 +245,8 @@ impl TokenTraceApp {
             scroll_to_selected: false,
             snapshot: Arc::new(AnalyticsSnapshot::default()),
             view: ViewSlice::default(),
+            cached_model_options: vec![(String::new(), "全部模型".to_string())],
+            cached_project_options: vec![(String::new(), "全部项目".to_string())],
             has_received_snapshot: false,
             slice_dirty: true,
             pending_theme_sync: true,
@@ -375,6 +379,7 @@ impl TokenTraceApp {
     pub fn apply_snapshot(&mut self, snapshot: Arc<AnalyticsSnapshot>) {
         let was_first = !self.has_received_snapshot;
         self.snapshot = snapshot;
+        self.rebuild_cached_filter_options();
         self.has_received_snapshot = true;
         self.foreground_rebuild_in_flight = false;
         if self
@@ -403,6 +408,26 @@ impl TokenTraceApp {
                 self.filter.time_range = TimeRangePreset::All;
                 self.rebuild_view_slice();
             }
+        }
+    }
+
+    fn rebuild_cached_filter_options(&mut self) {
+        self.cached_model_options.clear();
+        self.cached_model_options
+            .reserve(self.snapshot.available_models.len() + 1);
+        self.cached_model_options
+            .push((String::new(), "全部模型".to_string()));
+        for m in &self.snapshot.available_models {
+            self.cached_model_options.push((m.clone(), m.clone()));
+        }
+
+        self.cached_project_options.clear();
+        self.cached_project_options
+            .reserve(self.snapshot.available_projects.len() + 1);
+        self.cached_project_options
+            .push((String::new(), "全部项目".to_string()));
+        for p in &self.snapshot.available_projects {
+            self.cached_project_options.push((p.clone(), p.clone()));
         }
     }
 
@@ -445,7 +470,7 @@ impl TokenTraceApp {
                 .filtered_indices
                 .get(r)
                 .and_then(|&id| self.snapshot.request_by_id(id))
-                .map(|rec| (r, rec.raw.event_id.clone()))
+                .map(|rec| (r, rec.raw.event_id.to_string()))
         }) {
             Some((r, ev_id)) => {
                 self.selected_row = Some(r);
@@ -487,9 +512,10 @@ impl TokenTraceApp {
         let target_conv = req
             .raw
             .parent_cascade_id
-            .clone()
-            .or_else(|| req.raw.root_cascade_id.clone())
-            .unwrap_or_else(|| req.raw.conversation_id.clone());
+            .as_deref()
+            .or(req.raw.root_cascade_id.as_deref())
+            .unwrap_or(req.raw.conversation_id.as_ref())
+            .to_string();
         self.filter.conversation_id = Some(target_conv);
         // Clear scope if it was restricted to Subagent only so parent primary turns also appear
         if self.filter.scope == token_trace_core::ScopeFilter::Subagent {
@@ -1261,5 +1287,47 @@ mod tests {
         assert_eq!(cleared.window_height, None);
         assert!(!cleared.window_maximized);
         assert_eq!(cleared.request_column_widths, None);
+    }
+
+    #[test]
+    fn cached_filter_options_initialize_and_refresh_on_apply_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut app = make_test_app(AppSettings::default(), path);
+        assert_eq!(
+            app.cached_model_options,
+            vec![(String::new(), "全部模型".to_string())]
+        );
+        assert_eq!(
+            app.cached_project_options,
+            vec![(String::new(), "全部项目".to_string())]
+        );
+
+        let snap = Arc::new(AnalyticsSnapshot {
+            available_models: vec!["Gemini Neon (XHigh)".to_string()],
+            available_projects: vec!["work/token-trace".to_string()],
+            ..Default::default()
+        });
+        app.apply_snapshot(snap);
+        assert_eq!(
+            app.cached_model_options,
+            vec![
+                (String::new(), "全部模型".to_string()),
+                (
+                    "Gemini Neon (XHigh)".to_string(),
+                    "Gemini Neon (XHigh)".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            app.cached_project_options,
+            vec![
+                (String::new(), "全部项目".to_string()),
+                (
+                    "work/token-trace".to_string(),
+                    "work/token-trace".to_string()
+                ),
+            ]
+        );
     }
 }

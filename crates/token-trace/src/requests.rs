@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::{Local, TimeZone};
 use cpui::accesskit::Role;
 use cpui::{Align, CursorIcon, IconName, Key, Response, Sizing, Style, Tone, Ui, Widget};
@@ -382,7 +384,7 @@ impl Widget for TraceRowWidget<'_> {
                                     }
                                     RequestScope::Primary => {}
                                 }
-                                ui.text(&req.session_title)
+                                ui.text(req.session_title.as_ref())
                                     .text_size(12.0)
                                     .font_medium()
                                     .text_color(palette.text_primary)
@@ -653,7 +655,7 @@ impl Widget for TraceRowWidget<'_> {
 
 fn render_model_line_one(ui: &mut Ui<'_>, req: &RequestRecord, palette: &TokenPalette) {
     ui.row().w_fill().gap(4).items_center().children(|ui| {
-        ui.text(&req.raw.requested_model)
+        ui.text(req.raw.requested_model.as_ref())
             .text_size(11.5)
             .font_medium()
             .text_color(palette.text_primary)
@@ -670,10 +672,10 @@ fn render_model_line_one(ui: &mut Ui<'_>, req: &RequestRecord, palette: &TokenPa
 enum RowContextAction {
     OpenDetail(usize),
     FilterSession(String),
-    FilterParentSession(RequestRecord),
+    FilterParentSession(u32),
     FilterModel(String),
     CopyEventId(String),
-    CopyFullJson(RequestRecord),
+    CopyFullJson(u32),
 }
 
 /// Renders Tab 2 (`请求追踪`): a full-height variable-height virtualized 10-column sortable &
@@ -915,7 +917,7 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                 snapshot.requests[filtered[i] as usize]
                                     .raw
                                     .event_id
-                                    .as_str()
+                                    .as_ref()
                             })
                             .show(|ui, i| {
                                 let req = &snapshot.requests[filtered[i] as usize];
@@ -951,7 +953,7 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                     if ui.menu_item("仅看此会话").icon(IconName::Filter).clicked()
                                     {
                                         context_action = Some(RowContextAction::FilterSession(
-                                            req.raw.conversation_id.clone(),
+                                            req.raw.conversation_id.to_string(),
                                         ));
                                     }
                                     if has_parent
@@ -960,21 +962,20 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                             .icon(IconName::Layers)
                                             .clicked()
                                     {
-                                        context_action = Some(
-                                            RowContextAction::FilterParentSession(req.clone()),
-                                        );
+                                        context_action =
+                                            Some(RowContextAction::FilterParentSession(req.id));
                                     }
                                     if ui.menu_item("按此模型筛选").icon(IconName::Cpu).clicked()
                                     {
                                         context_action = Some(RowContextAction::FilterModel(
-                                            req.raw.requested_model.clone(),
+                                            req.raw.requested_model.to_string(),
                                         ));
                                     }
                                     ui.menu_separator();
                                     if ui.menu_item("复制 Event ID").icon(IconName::Copy).clicked()
                                     {
                                         context_action = Some(RowContextAction::CopyEventId(
-                                            req.raw.event_id.clone(),
+                                            req.raw.event_id.to_string(),
                                         ));
                                     }
                                     if ui
@@ -983,7 +984,7 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                                         .clicked()
                                     {
                                         context_action =
-                                            Some(RowContextAction::CopyFullJson(req.clone()));
+                                            Some(RowContextAction::CopyFullJson(req.id));
                                     }
                                 });
                             })
@@ -1038,8 +1039,11 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                 app.filter.conversation_id = Some(conv_id);
                 app.rebuild_view_slice();
             }
-            RowContextAction::FilterParentSession(rec) => {
-                app.filter_parent_session_of(&rec);
+            RowContextAction::FilterParentSession(req_id) => {
+                let snapshot = Arc::clone(&app.snapshot);
+                if let Some(rec) = snapshot.request_by_id(req_id) {
+                    app.filter_parent_session_of(rec);
+                }
             }
             RowContextAction::FilterModel(model) => {
                 app.filter.model = Some(model);
@@ -1050,10 +1054,12 @@ pub fn render_requests_table(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: 
                 ui.copy_text(&ev_id);
                 ui.toast("已复制 Event ID").success();
             }
-            RowContextAction::CopyFullJson(rec) => {
-                let payload = export_requests_json(&[&rec]).unwrap_or_default();
-                ui.copy_text(&payload);
-                ui.toast("已复制完整请求 JSON").success();
+            RowContextAction::CopyFullJson(req_id) => {
+                if let Some(rec) = app.snapshot.request_by_id(req_id) {
+                    let payload = export_requests_json(&[rec]).unwrap_or_default();
+                    ui.copy_text(&payload);
+                    ui.toast("已复制完整请求 JSON").success();
+                }
             }
         }
     }

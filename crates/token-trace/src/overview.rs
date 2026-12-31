@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use cpui::{Align, Color, CursorIcon, IconName, Rect, Side, Sizing, Tone, Ui};
@@ -22,7 +23,7 @@ use crate::theme::TokenPalette;
 /// Renders Tab 1 (`数据概览`) inside a smooth vertical scroll viewport.
 pub fn render_overview(ui: &mut Ui<'_>, app: &mut TokenTraceApp, palette: &TokenPalette) {
     let unit = app.settings.unit_mode;
-    let ov = app.view.overview.clone();
+    let ov = Arc::clone(&app.view.overview);
     let active_slice_label = app.filter.time_slice.as_ref().map(|s| s.label.clone());
     let active_slice_bounds = app
         .filter

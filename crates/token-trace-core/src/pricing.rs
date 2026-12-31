@@ -17,12 +17,12 @@ pub struct CostEstimate {
     pub cache_savings_usd: f64,
 }
 
-/// Looks up bundled offline API-equivalent reference pricing for a normalized model name.
+/// Looks up bundled offline API-equivalent reference pricing for a normalized model family name
+/// (e.g. `"Gemini Neon"`, `"Claude Opus 4.6"`).
 ///
 /// Returns `None` for unmapped / custom models so callers display `—` rather than `$0.00`.
-pub fn lookup_pricing(model_name: &str) -> Option<ModelPricingRate> {
-    let id = parse_model_identity(model_name);
-    let family = id.family.to_ascii_lowercase();
+pub fn lookup_pricing_by_family(family: &str) -> Option<ModelPricingRate> {
+    let family = family.to_ascii_lowercase();
 
     match family.as_str() {
         // Antigravity Gemini 4 codename families (API-equivalent reference tiers)
@@ -149,11 +149,21 @@ pub fn lookup_pricing(model_name: &str) -> Option<ModelPricingRate> {
     }
 }
 
-/// Estimates API-equivalent USD cost and prompt-cache savings for a request.
+/// Looks up bundled offline API-equivalent reference pricing for a normalized model name.
+///
+/// Returns `None` for unmapped / custom models so callers display `—` rather than `$0.00`.
+pub fn lookup_pricing(model_name: &str) -> Option<ModelPricingRate> {
+    let id = parse_model_identity(model_name);
+    lookup_pricing_by_family(&id.family)
+}
+
+/// Computes API-equivalent USD cost and prompt-cache savings using a pre-resolved [`ModelPricingRate`].
 ///
 /// Cache savings formula: `cache_read * max(0, input_rate - cache_read_rate) / 1_000_000`.
-pub fn estimate_cost(model_name: &str, tokens: &NormalizedTokenUsage) -> Option<CostEstimate> {
-    let rate = lookup_pricing(model_name)?;
+pub fn estimate_cost_with_rate(
+    rate: ModelPricingRate,
+    tokens: &NormalizedTokenUsage,
+) -> CostEstimate {
     let total_cost_usd = (tokens.uncached_input as f64 * rate.input_per_m
         + tokens.cache_read as f64 * rate.cache_read_per_m
         + tokens.cache_write as f64 * rate.cache_write_per_m
@@ -163,10 +173,18 @@ pub fn estimate_cost(model_name: &str, tokens: &NormalizedTokenUsage) -> Option<
         * (rate.input_per_m - rate.cache_read_per_m).max(0.0)
         / 1_000_000.0;
 
-    Some(CostEstimate {
+    CostEstimate {
         total_cost_usd,
         cache_savings_usd,
-    })
+    }
+}
+
+/// Estimates API-equivalent USD cost and prompt-cache savings for a request.
+///
+/// Cache savings formula: `cache_read * max(0, input_rate - cache_read_rate) / 1_000_000`.
+pub fn estimate_cost(model_name: &str, tokens: &NormalizedTokenUsage) -> Option<CostEstimate> {
+    let rate = lookup_pricing(model_name)?;
+    Some(estimate_cost_with_rate(rate, tokens))
 }
 
 #[cfg(test)]

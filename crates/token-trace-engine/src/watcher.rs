@@ -17,6 +17,21 @@ const MAX_DEBOUNCE_WAIT: Duration = Duration::from_millis(800);
 const ACTIVE_WAL_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const ACTIVE_WAL_RECENT_WINDOW_SECS: u64 = 30 * 60;
 const LOOP_TICK: Duration = Duration::from_millis(80);
+/// Idle settle window before flushing deferred background live-watch disk-cache updates.
+const BACKGROUND_CACHE_IDLE_FLUSH: Duration = Duration::from_secs(5);
+/// Maximum dirty-cache age cap before flushing deferred background live-watch disk-cache updates.
+const BACKGROUND_CACHE_MAX_DIRTY_AGE: Duration = Duration::from_secs(30);
+
+fn should_flush_deferred_cache(
+    first_dirty_at: Instant,
+    last_dirty_at: Instant,
+    now: Instant,
+    idle_window: Duration,
+    max_dirty_age: Duration,
+) -> bool {
+    now.saturating_duration_since(last_dirty_at) >= idle_window
+        || now.saturating_duration_since(first_dirty_at) >= max_dirty_age
+}
 
 /// Messages emitted by the background engine thread to the UI.
 #[derive(Debug, Clone)]
@@ -342,23 +357,27 @@ fn run_engine_loop<W>(
         let mut pending_mode: Option<PendingScanMode> = None;
         let mut roots_changed = false;
 
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                EngineCommand::Shutdown => return,
-                EngineCommand::RefreshNow => {
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(EngineCommand::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = coordinator.flush_cache_if_dirty();
+                    return;
+                }
+                Ok(EngineCommand::RefreshNow) => {
                     elevate_scan_mode(&mut pending_mode, PendingScanMode::QuietForced);
                 }
-                EngineCommand::ResetCacheAndRefresh => {
+                Ok(EngineCommand::ResetCacheAndRefresh) => {
                     if let Err(err) = coordinator.reset_cache() {
                         send_event(EngineEvent::Error(format!("清理本地缓存失败: {err}")));
                     }
                     elevate_scan_mode(&mut pending_mode, PendingScanMode::ForegroundRebuild);
                 }
-                EngineCommand::UpdateCustomPaths(paths) => {
+                Ok(EngineCommand::UpdateCustomPaths(paths)) => {
                     coordinator.update_custom_paths(paths);
                     elevate_scan_mode(&mut pending_mode, PendingScanMode::QuietForced);
                     roots_changed = true;
                 }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
 
@@ -391,7 +410,11 @@ fn run_engine_loop<W>(
             debouncer.reset();
             let maybe_snap = match mode {
                 PendingScanMode::BackgroundIfChanged => {
-                    coordinator.run_incremental_scan_if_changed(|_| {})
+                    let max_age_reached = coordinator
+                        .first_cache_dirty_at()
+                        .is_some_and(|first| first.elapsed() >= BACKGROUND_CACHE_MAX_DIRTY_AGE);
+                    coordinator
+                        .run_incremental_scan_if_changed_with_persist(max_age_reached, |_| {})
                 }
                 PendingScanMode::QuietForced => Some(coordinator.run_incremental_scan(|_| {})),
                 PendingScanMode::ForegroundRebuild => Some(coordinator.run_incremental_scan(|p| {
@@ -423,6 +446,26 @@ fn run_engine_loop<W>(
                     },
                 });
             }
+        }
+
+        // 6. Flush deferred background disk-cache mutations after quiet settle (5s) or max dirty age (30s)
+        if coordinator.has_dirty_cache()
+            && let (Some(first_dirty), Some(last_dirty)) = (
+                coordinator.first_cache_dirty_at(),
+                coordinator.last_cache_dirty_at(),
+            )
+            && should_flush_deferred_cache(
+                first_dirty,
+                last_dirty,
+                Instant::now(),
+                BACKGROUND_CACHE_IDLE_FLUSH,
+                BACKGROUND_CACHE_MAX_DIRTY_AGE,
+            )
+            && let Err(err) = coordinator.flush_cache_if_dirty()
+        {
+            send_event(EngineEvent::Error(format!(
+                "写入本地增量索引缓存失败: {err}"
+            )));
         }
 
         thread::sleep(LOOP_TICK);
@@ -841,6 +884,193 @@ mod tests {
         assert!(wake_count.load(Ordering::Relaxed) >= 2);
 
         handle.shutdown();
+        drop(writer);
+    }
+
+    #[test]
+    fn deferred_cache_flush_policy_enforces_idle_window_and_max_dirty_age_cap() {
+        let t0 = Instant::now();
+        // Idle settle window: flushes once 5s pass after last mutation
+        assert!(!should_flush_deferred_cache(
+            t0,
+            t0,
+            t0 + Duration::from_millis(4_999),
+            BACKGROUND_CACHE_IDLE_FLUSH,
+            BACKGROUND_CACHE_MAX_DIRTY_AGE
+        ));
+        assert!(should_flush_deferred_cache(
+            t0,
+            t0,
+            t0 + Duration::from_secs(5),
+            BACKGROUND_CACHE_IDLE_FLUSH,
+            BACKGROUND_CACHE_MAX_DIRTY_AGE
+        ));
+
+        // Continuous mutations every 2s never satisfy idle window, but hit 30s max dirty age cap
+        assert!(!should_flush_deferred_cache(
+            t0,
+            t0 + Duration::from_secs(28),
+            t0 + Duration::from_millis(29_999),
+            BACKGROUND_CACHE_IDLE_FLUSH,
+            BACKGROUND_CACHE_MAX_DIRTY_AGE
+        ));
+        assert!(should_flush_deferred_cache(
+            t0,
+            t0 + Duration::from_secs(28),
+            t0 + Duration::from_secs(30),
+            BACKGROUND_CACHE_IDLE_FLUSH,
+            BACKGROUND_CACHE_MAX_DIRTY_AGE
+        ));
+    }
+
+    #[test]
+    fn background_live_watch_throttles_disk_writes_and_flushes_on_refresh_and_shutdown() {
+        use crate::cache::DiskIndexCache;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("antigravity");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir_all(data_root.join("conversations")).unwrap();
+
+        let db_path = data_root.join("conversations/throttle-conv.db");
+        let writer = Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO gen_metadata VALUES (0, ?1)",
+                [&make_gen_blob(1000, "req-1")],
+            )
+            .unwrap();
+
+        let cache_file = DiskIndexCache::index_file_path(&cache_dir);
+        let cfg = ScanConfig {
+            cache_dir: cache_dir.clone(),
+            custom_paths: vec![data_root],
+            include_default_roots: false,
+        };
+        let mut handle = EngineHandle::spawn(cfg, || {});
+
+        // 1. Initial startup persists index-v1.bin immediately
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_initial = false;
+        while Instant::now() < deadline {
+            if let Ok(EngineEvent::Snapshot(snap)) =
+                handle.receiver().recv_timeout(Duration::from_millis(100))
+                && snap.requests.len() == 1
+            {
+                got_initial = true;
+                break;
+            }
+        }
+        assert!(got_initial, "missing initial snapshot");
+        assert!(
+            cache_file.is_file(),
+            "startup must persist index-v1.bin immediately"
+        );
+
+        // Remove disk cache file as a sentinel to detect whether background ticks rewrite disk
+        std::fs::remove_file(&cache_file).unwrap();
+
+        // 2. Background WAL append publishes fresh Snapshot (< 2s) WITHOUT rewriting disk cache immediately
+        let t_write = Instant::now();
+        writer
+            .execute(
+                "INSERT INTO gen_metadata VALUES (1, ?1)",
+                [&make_gen_blob(2000, "req-2")],
+            )
+            .unwrap();
+        let mut got_live_2 = false;
+        while t_write.elapsed() < Duration::from_secs(2) {
+            if let Ok(EngineEvent::Snapshot(snap)) =
+                handle.receiver().recv_timeout(Duration::from_millis(50))
+                && snap.requests.len() == 2
+            {
+                got_live_2 = true;
+                break;
+            }
+        }
+        assert!(
+            got_live_2,
+            "background WAL append must deliver fresh snapshot within 2s"
+        );
+        assert!(
+            !cache_file.exists(),
+            "post-startup background live-watch tick must throttle disk rewrite instead of writing immediately"
+        );
+
+        // 3. Explicit RefreshNow flushes deferred dirty cache synchronously even with zero new changes
+        handle.refresh_now();
+        let refresh_deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_refresh = false;
+        while Instant::now() < refresh_deadline {
+            if let Ok(EngineEvent::Snapshot(snap)) =
+                handle.receiver().recv_timeout(Duration::from_millis(50))
+                && snap.requests.len() == 2
+            {
+                got_refresh = true;
+                break;
+            }
+        }
+        assert!(got_refresh, "RefreshNow must emit snapshot");
+        assert!(
+            cache_file.is_file(),
+            "RefreshNow must synchronously flush deferred dirty cache to disk"
+        );
+        let loaded_after_refresh = DiskIndexCache::load(&cache_file);
+        assert_eq!(
+            loaded_after_refresh
+                .entries
+                .values()
+                .map(|e| e.output.requests.len())
+                .sum::<usize>(),
+            2
+        );
+
+        // 4. Another background WAL append defers disk write, and clean Shutdown flushes synchronously!
+        std::fs::remove_file(&cache_file).unwrap();
+        let t_write_3 = Instant::now();
+        writer
+            .execute(
+                "INSERT INTO gen_metadata VALUES (2, ?1)",
+                [&make_gen_blob(3000, "req-3")],
+            )
+            .unwrap();
+        let mut got_live_3 = false;
+        while t_write_3.elapsed() < Duration::from_secs(2) {
+            if let Ok(EngineEvent::Snapshot(snap)) =
+                handle.receiver().recv_timeout(Duration::from_millis(50))
+                && snap.requests.len() == 3
+            {
+                got_live_3 = true;
+                break;
+            }
+        }
+        assert!(got_live_3, "second background WAL append must arrive < 2s");
+        assert!(
+            !cache_file.exists(),
+            "second background live-watch tick should still defer disk write"
+        );
+
+        handle.shutdown();
+        assert!(
+            cache_file.is_file(),
+            "clean engine shutdown must synchronously flush deferred dirty cache"
+        );
+        let loaded_after_shutdown = DiskIndexCache::load(&cache_file);
+        assert_eq!(
+            loaded_after_shutdown
+                .entries
+                .values()
+                .map(|e| e.output.requests.len())
+                .sum::<usize>(),
+            3
+        );
         drop(writer);
     }
 }

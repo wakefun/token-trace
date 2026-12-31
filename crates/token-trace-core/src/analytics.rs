@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::model::{
     CacheAnomaly, CacheAnomalyKind, NormalizedTokenUsage, RequestRecord, RequestScope,
@@ -287,11 +288,137 @@ pub fn compute_aggregate_ttft<'a>(
 #[derive(Debug, Clone)]
 struct CacheBaseline {
     timestamp_ms: i64,
-    model_family: String,
-    model_effort: Option<String>,
+    model_family: Arc<str>,
+    model_effort: Option<Arc<str>>,
     total_input: u64,
     cache_read: u64,
     hit_rate: f64,
+}
+
+#[derive(Debug, Default)]
+struct ConvSeqState {
+    cache_baseline: Option<CacheBaseline>,
+    last_model: Option<Arc<str>>,
+}
+
+#[inline]
+fn annotate_single_record(rec: &mut RequestRecord, states: &mut HashMap<Arc<str>, ConvSeqState>) {
+    rec.cache_anomaly = None;
+    rec.model_switched = false;
+    rec.previous_model = None;
+
+    let state = if let Some(existing) = states.get_mut(rec.raw.conversation_id.as_ref()) {
+        existing
+    } else {
+        states
+            .entry(Arc::clone(&rec.raw.conversation_id))
+            .or_default()
+    };
+
+    // Reset cache baseline on Compaction and skip flagging checkpoints
+    if rec.raw.scope == RequestScope::Compaction {
+        state.cache_baseline = None;
+        return;
+    }
+
+    // Consecutive model switch detection (`⇄`) within the same conversation
+    if let Some(prev_model) = &state.last_model
+        && !prev_model.eq_ignore_ascii_case(&rec.raw.requested_model)
+    {
+        rec.model_switched = true;
+        rec.previous_model = Some(Arc::clone(prev_model));
+    }
+    if !rec.raw.requested_model.is_empty() && rec.raw.requested_model.as_ref() != "Unknown Model" {
+        state.last_model = Some(Arc::clone(&rec.raw.requested_model));
+    }
+
+    // Skip cache-anomaly evaluation on records with unknown cache metrics or empty failed requests
+    let curr_input = rec.raw.tokens.total_input();
+    if !rec.raw.tokens.cache_metrics_known || curr_input == 0 {
+        if rec.raw.status != RequestStatus::Error {
+            // Unreported non-error turn breaks baseline continuity
+            state.cache_baseline = None;
+        }
+        return;
+    }
+
+    let curr_cache = rec.raw.tokens.cache_read;
+    let curr_hit = (curr_cache as f64 / curr_input as f64).clamp(0.0, 1.0);
+
+    if let Some(prev) = &state.cache_baseline {
+        let same_model_bucket = prev.model_family.eq_ignore_ascii_case(&rec.model_family)
+            && match (&prev.model_effort, &rec.model_effort) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            };
+        let dt_ms = rec.raw.timestamp_ms - prev.timestamp_ms;
+        let within_window = (0..=180_000).contains(&dt_ms);
+        let large_enough =
+            curr_input >= 4_000 && (curr_input as f64) >= 0.6 * (prev.total_input as f64);
+
+        if same_model_bucket && within_window && large_enough {
+            let delta_secs = dt_ms as f64 / 1000.0;
+            if prev.cache_read > 0 && prev.hit_rate >= 0.20 && curr_cache == 0 {
+                rec.cache_anomaly = Some(Box::new(CacheAnomaly {
+                    kind: CacheAnomalyKind::Cleared,
+                    prev_hit_rate: prev.hit_rate,
+                    curr_hit_rate: curr_hit,
+                    prev_input: prev.total_input,
+                    curr_input,
+                    delta_secs,
+                    explanation: format!(
+                        "热缓存清空：同模型连续请求间隔 {:.0}s，缓存命中率由 {:.1}% 骤降至 0.0%（输入 {} -> {}）",
+                        delta_secs,
+                        prev.hit_rate * 100.0,
+                        prev.total_input,
+                        curr_input
+                    ),
+                }));
+            } else if prev.cache_read > 0
+                && prev.hit_rate >= 0.30
+                && curr_hit < prev.hit_rate * 0.5
+                && (prev.hit_rate - curr_hit) >= 0.25
+            {
+                rec.cache_anomaly = Some(Box::new(CacheAnomaly {
+                    kind: CacheAnomalyKind::Dropped,
+                    prev_hit_rate: prev.hit_rate,
+                    curr_hit_rate: curr_hit,
+                    prev_input: prev.total_input,
+                    curr_input,
+                    delta_secs,
+                    explanation: format!(
+                        "缓存命中率骤降：同模型连续请求间隔 {:.0}s，命中率由 {:.1}% 降至 {:.1}%",
+                        delta_secs,
+                        prev.hit_rate * 100.0,
+                        curr_hit * 100.0
+                    ),
+                }));
+            } else if prev.cache_read == 0 && prev.total_input >= 4_000 && curr_cache == 0 {
+                rec.cache_anomaly = Some(Box::new(CacheAnomaly {
+                    kind: CacheAnomalyKind::Missed,
+                    prev_hit_rate: prev.hit_rate,
+                    curr_hit_rate: curr_hit,
+                    prev_input: prev.total_input,
+                    curr_input,
+                    delta_secs,
+                    explanation: format!(
+                        "连续大上下文缓存未命中：同模型连续请求间隔 {:.0}s（输入 {} -> {}），均未命中提示词缓存",
+                        delta_secs, prev.total_input, curr_input
+                    ),
+                }));
+            }
+        }
+    }
+
+    state.cache_baseline = Some(CacheBaseline {
+        timestamp_ms: rec.raw.timestamp_ms,
+        model_family: Arc::clone(&rec.model_family),
+        model_effort: rec.model_effort.clone(),
+        total_input: curr_input,
+        cache_read: curr_cache,
+        hit_rate: curr_hit,
+    });
 }
 
 /// Detects chronological per-conversation cache anomalies (`Cleared`, `Dropped`, `Missed`)
@@ -303,134 +430,52 @@ struct CacheBaseline {
 /// - Compares consecutive same-`(model_family, model_effort)` turns within `<= 180s`
 ///   where `total_input >= 4000` and `total_input >= 0.6 * prev_input`.
 pub fn annotate_conversation_sequences(records: &mut [RequestRecord]) {
-    let mut by_conv: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, rec) in records.iter().enumerate() {
-        by_conv
-            .entry(rec.raw.conversation_id.clone())
-            .or_default()
-            .push(idx);
+    if records.is_empty() {
+        return;
     }
 
-    for mut indices in by_conv.into_values() {
-        indices.sort_by(|&a, &b| {
+    // Fast path: when input is already chronologically ordered (as guaranteed by `build_snapshot_with_tz`),
+    // run a single O(N) pass over `records` with zero per-conversation index vectors.
+    let sorted_for_single_pass = records.windows(2).all(|w| {
+        let a = &w[0].raw;
+        let b = &w[1].raw;
+        (
+            a.timestamp_ms,
+            a.conversation_id.as_ref(),
+            a.gen_index,
+            a.event_id.as_ref(),
+        ) <= (
+            b.timestamp_ms,
+            b.conversation_id.as_ref(),
+            b.gen_index,
+            b.event_id.as_ref(),
+        )
+    }) || records.windows(2).all(|w| {
+        let a = &w[0].raw;
+        let b = &w[1].raw;
+        (a.timestamp_ms, a.gen_index, a.event_id.as_ref())
+            <= (b.timestamp_ms, b.gen_index, b.event_id.as_ref())
+    });
+
+    let mut states: HashMap<Arc<str>, ConvSeqState> = HashMap::new();
+    if sorted_for_single_pass {
+        for rec in records.iter_mut() {
+            annotate_single_record(rec, &mut states);
+        }
+    } else {
+        // Fallback for unsorted direct callers / unit tests: sort a single index vector once.
+        let mut order: Vec<usize> = (0..records.len()).collect();
+        order.sort_by(|&a, &b| {
             let ra = &records[a].raw;
             let rb = &records[b].raw;
             ra.timestamp_ms
                 .cmp(&rb.timestamp_ms)
+                .then_with(|| ra.conversation_id.cmp(&rb.conversation_id))
                 .then_with(|| ra.gen_index.cmp(&rb.gen_index))
                 .then_with(|| ra.event_id.cmp(&rb.event_id))
         });
-
-        let mut cache_baseline: Option<CacheBaseline> = None;
-        let mut last_model: Option<String> = None;
-
-        for idx in indices {
-            let rec = &mut records[idx];
-            rec.cache_anomaly = None;
-            rec.model_switched = false;
-            rec.previous_model = None;
-
-            // Reset cache baseline on Compaction and skip flagging checkpoints
-            if rec.raw.scope == RequestScope::Compaction {
-                cache_baseline = None;
-                continue;
-            }
-
-            // Consecutive model switch detection (`⇄`) within the same conversation
-            if let Some(prev_model) = &last_model
-                && !prev_model.eq_ignore_ascii_case(&rec.raw.requested_model)
-            {
-                rec.model_switched = true;
-                rec.previous_model = Some(prev_model.clone());
-            }
-            if !rec.raw.requested_model.is_empty() && rec.raw.requested_model != "Unknown Model" {
-                last_model = Some(rec.raw.requested_model.clone());
-            }
-
-            // Skip cache-anomaly evaluation on records with unknown cache metrics or empty failed requests
-            let curr_input = rec.raw.tokens.total_input();
-            if !rec.raw.tokens.cache_metrics_known || curr_input == 0 {
-                if rec.raw.status != RequestStatus::Error {
-                    // Unreported non-error turn breaks baseline continuity
-                    cache_baseline = None;
-                }
-                continue;
-            }
-
-            let curr_cache = rec.raw.tokens.cache_read;
-            let curr_hit = (curr_cache as f64 / curr_input as f64).clamp(0.0, 1.0);
-
-            if let Some(prev) = &cache_baseline {
-                let same_model_bucket = prev.model_family.eq_ignore_ascii_case(&rec.model_family)
-                    && prev.model_effort.as_deref().map(str::to_ascii_lowercase)
-                        == rec.model_effort.as_deref().map(str::to_ascii_lowercase);
-                let dt_ms = rec.raw.timestamp_ms - prev.timestamp_ms;
-                let within_window = (0..=180_000).contains(&dt_ms);
-                let large_enough =
-                    curr_input >= 4_000 && (curr_input as f64) >= 0.6 * (prev.total_input as f64);
-
-                if same_model_bucket && within_window && large_enough {
-                    let delta_secs = dt_ms as f64 / 1000.0;
-                    if prev.cache_read > 0 && prev.hit_rate >= 0.20 && curr_cache == 0 {
-                        rec.cache_anomaly = Some(CacheAnomaly {
-                            kind: CacheAnomalyKind::Cleared,
-                            prev_hit_rate: prev.hit_rate,
-                            curr_hit_rate: curr_hit,
-                            prev_input: prev.total_input,
-                            curr_input,
-                            delta_secs,
-                            explanation: format!(
-                                "热缓存清空：同模型连续请求间隔 {:.0}s，缓存命中率由 {:.1}% 骤降至 0.0%（输入 {} -> {}）",
-                                delta_secs,
-                                prev.hit_rate * 100.0,
-                                prev.total_input,
-                                curr_input
-                            ),
-                        });
-                    } else if prev.cache_read > 0
-                        && prev.hit_rate >= 0.30
-                        && curr_hit < prev.hit_rate * 0.5
-                        && (prev.hit_rate - curr_hit) >= 0.25
-                    {
-                        rec.cache_anomaly = Some(CacheAnomaly {
-                            kind: CacheAnomalyKind::Dropped,
-                            prev_hit_rate: prev.hit_rate,
-                            curr_hit_rate: curr_hit,
-                            prev_input: prev.total_input,
-                            curr_input,
-                            delta_secs,
-                            explanation: format!(
-                                "缓存命中率骤降：同模型连续请求间隔 {:.0}s，命中率由 {:.1}% 降至 {:.1}%",
-                                delta_secs,
-                                prev.hit_rate * 100.0,
-                                curr_hit * 100.0
-                            ),
-                        });
-                    } else if prev.cache_read == 0 && prev.total_input >= 4_000 && curr_cache == 0 {
-                        rec.cache_anomaly = Some(CacheAnomaly {
-                            kind: CacheAnomalyKind::Missed,
-                            prev_hit_rate: prev.hit_rate,
-                            curr_hit_rate: curr_hit,
-                            prev_input: prev.total_input,
-                            curr_input,
-                            delta_secs,
-                            explanation: format!(
-                                "连续大上下文缓存未命中：同模型连续请求间隔 {:.0}s（输入 {} -> {}），均未命中提示词缓存",
-                                delta_secs, prev.total_input, curr_input
-                            ),
-                        });
-                    }
-                }
-            }
-
-            cache_baseline = Some(CacheBaseline {
-                timestamp_ms: rec.raw.timestamp_ms,
-                model_family: rec.model_family.clone(),
-                model_effort: rec.model_effort.clone(),
-                total_input: curr_input,
-                cache_read: curr_cache,
-                hit_rate: curr_hit,
-            });
+        for idx in order {
+            annotate_single_record(&mut records[idx], &mut states);
         }
     }
 }
@@ -458,11 +503,11 @@ mod tests {
         let cache_hit_rate = compute_cache_hit_rate(&tokens);
         RequestRecord {
             id,
-            raw: RawRequestRecord {
-                event_id: format!("ev-{id}"),
+            raw: Arc::new(RawRequestRecord {
+                event_id: Arc::from(format!("ev-{id}")),
                 harness: HarnessId::GoogleAntigravity,
                 sub_source: SubSource::Desktop,
-                conversation_id: conv.to_string(),
+                conversation_id: Arc::from(conv),
                 execution_id: None,
                 provider_request_id: None,
                 provider_response_id: None,
@@ -474,7 +519,7 @@ mod tests {
                 parent_cascade_id: None,
                 root_cascade_id: None,
                 fork_source_cascade_id: None,
-                requested_model: mid.canonical_name,
+                requested_model: Arc::from(mid.canonical_name),
                 model_enum: None,
                 response_model: None,
                 response_model_full: None,
@@ -488,15 +533,15 @@ mod tests {
                 error: None,
                 retry_errors: Vec::new(),
                 step_indices: Vec::new(),
-                source_path: "test.db".to_string(),
+                source_path: Arc::from("test.db"),
                 from_fallback: false,
-            },
-            session_title: "Test".to_string(),
+            }),
+            session_title: Arc::from("Test"),
             workspace_path: None,
-            project_label: "test".to_string(),
+            project_label: Arc::from("test"),
             git_branch: None,
-            model_family: mid.family,
-            model_effort: mid.effort,
+            model_family: Arc::from(mid.family),
+            model_effort: mid.effort.map(Arc::from),
             local_date: NaiveDate::from_ymd_opt(2026, 5, 10).unwrap(),
             local_hour: 10,
             cache_hit_rate,
@@ -674,6 +719,70 @@ mod tests {
             switched_seq[1].previous_model.as_deref(),
             Some("Gemini Neon (XHigh)")
         );
+
+        // 6) Unsorted input fallback produces identical results to sorted input fast path
+        let mut sorted_multi = vec![
+            make_record(
+                1,
+                "c-a",
+                base_ts,
+                "Gemini Neon (XHigh)",
+                RequestScope::Primary,
+                NormalizedTokenUsage::from_raw(4000, 16000, 0, 500, 0, 500, true),
+                TimingMetrics::default(),
+            ),
+            make_record(
+                2,
+                "c-b",
+                base_ts + 10_000,
+                "Gemini Neon (XHigh)",
+                RequestScope::Primary,
+                NormalizedTokenUsage::from_raw(4000, 16000, 0, 500, 0, 500, true),
+                TimingMetrics::default(),
+            ),
+            make_record(
+                3,
+                "c-a",
+                base_ts + 30_000,
+                "Gemini Neon (XHigh)",
+                RequestScope::Primary,
+                NormalizedTokenUsage::from_raw(20000, 0, 0, 500, 0, 500, true),
+                TimingMetrics::default(),
+            ),
+            make_record(
+                4,
+                "c-b",
+                base_ts + 40_000,
+                "Gemini Carbon (High)",
+                RequestScope::Primary,
+                NormalizedTokenUsage::from_raw(20000, 0, 0, 500, 0, 500, true),
+                TimingMetrics::default(),
+            ),
+        ];
+        let mut unsorted_multi = vec![
+            sorted_multi[3].clone(),
+            sorted_multi[2].clone(),
+            sorted_multi[1].clone(),
+            sorted_multi[0].clone(),
+        ];
+        annotate_conversation_sequences(&mut sorted_multi);
+        annotate_conversation_sequences(&mut unsorted_multi);
+
+        // Compare by event_id
+        for s in &sorted_multi {
+            let u = unsorted_multi
+                .iter()
+                .find(|r| r.event_id() == s.event_id())
+                .unwrap();
+            assert_eq!(s.cache_anomaly, u.cache_anomaly);
+            assert_eq!(s.model_switched, u.model_switched);
+            assert_eq!(s.previous_model, u.previous_model);
+        }
+        assert_eq!(
+            sorted_multi[2].cache_anomaly.as_ref().map(|a| a.kind),
+            Some(CacheAnomalyKind::Cleared)
+        );
+        assert!(sorted_multi[3].model_switched);
     }
 
     #[test]
